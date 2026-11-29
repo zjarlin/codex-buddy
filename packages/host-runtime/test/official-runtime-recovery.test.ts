@@ -222,6 +222,58 @@ describe("official Runtime Scope recovery", () => {
     await expect(f.scope.start()).rejects.toThrow("unavailable");
   });
 
+  it("restarts on demand even without automatic recovery", async () => {
+    const f = scopeWith();
+    const desktop = f.client();
+    try {
+      await f.scope.start();
+      await desktop.initializeProtocol(params);
+      await expect(desktop.request("model/list", {})).resolves.toBeDefined();
+
+      // A Desktop that saw a drained generation must heal without opting into
+      // the backoff schedule; that schedule would leave the user waiting.
+      await f.scope.restart();
+      expect(f.createBackend).toHaveBeenCalledTimes(2);
+      expect(f.events).toEqual(["start:0", "stop:0", "start:1"]);
+      expect(f.scope.gate.phase).toBe("ready");
+      expect(f.diagnostics.join("")).not.toContain("restarting in");
+      // The already attached client reconnects and reinitializes on the replacement.
+      await expect(desktop.request("model/list", {})).resolves.toBeDefined();
+    } finally {
+      await desktop.close();
+      await f.scope.close();
+    }
+  });
+
+  it("waits for in-flight admissions before publishing the replacement as ready", async () => {
+    const f = scopeWith();
+    const desktop = f.client();
+    try {
+      await f.scope.start();
+      await desktop.initializeProtocol(params);
+      // Hold one admission the way a long native request would.
+      const release = f.scope.gate.admit();
+      const restarting = f.scope.restart();
+      // A restart cannot publish ready while the retired request still holds one.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(f.scope.gate.phase).not.toBe("ready");
+      release();
+      await restarting;
+      expect(f.scope.gate.phase).toBe("ready");
+      await expect(desktop.request("model/list", {})).resolves.toBeDefined();
+    } finally {
+      await desktop.close();
+      await f.scope.close();
+    }
+  });
+
+  it("refuses to restart a closed Scope", async () => {
+    const f = scopeWith({ delaysMs: [5] });
+    await f.scope.start();
+    await f.scope.close();
+    await expect(f.scope.restart()).rejects.toThrow("unavailable");
+  });
+
   it("without recovery stops a failed live generation once and never replaces it", async () => {
     const f = scopeWith();
     const first = f.client();

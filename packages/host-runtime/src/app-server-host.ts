@@ -487,6 +487,7 @@ import {
   OfficialRuntimeClient,
   OfficialRuntimeScope,
 } from "./codex-runtime/official-runtime-scope.js";
+import type { OfficialWorkGate } from "./codex-runtime/official-work-gate.js";
 import type { HostUpdateCoordinator } from "./update-coordinator.js";
 import type { HostAutoUpdateParticipant } from "./host-auto-update.js";
 import {
@@ -717,6 +718,60 @@ function errorMessage(error: unknown): string {
  */
 const OFFICIAL_THREAD_MISSING =
   /no rollout found for thread id|thread not found|invalid thread id/i;
+
+/**
+ * 原生 app-server 进入 graceful shutdown 后仍接受连接，但每个 `turn/start` 都回
+ * `-32603 Server is draining; retry after reconnecting`，并且进程随后退出（远端
+ * Desktop 的引导脚本会先杀掉上一代 app-server）。这条错误不是用户请求的问题，
+ * 只有换一代原生进程再重放才能恢复，所以按“可自愈”处理，不按普通失败上报。
+ */
+const NATIVE_DRAINING = /server is draining/i;
+/** Owner-side retirement of a generation (process exit or transport failure). */
+const RETIRED_OFFICIAL_REQUEST = /official connection retired/i;
+
+function officialErrorMessage(error: unknown): string {
+  if (isRecord(error) && typeof error.message === "string") return error.message;
+  return errorMessage(error);
+}
+
+/**
+ * 换一代原生进程就能恢复的失败。`draining` 来自原生自己的优雅退出；
+ * `retired` 来自 Host 在进程退出/连接断开时退休的代际。两者都不是用户请求的问题。
+ */
+function isRecoverableOfficialFailure(error: unknown): boolean {
+  const message = officialErrorMessage(error);
+  return NATIVE_DRAINING.test(message) || RETIRED_OFFICIAL_REQUEST.test(message);
+}
+
+/**
+ * Desktop 帧在原生拒绝（draining）后允许重放的方法。只登记用户回合的起点：
+ * 换一代原生进程后 `thread/start` 会新建 Thread，重放会造成重复项目条目。
+ */
+const REPLAYABLE_AFTER_DRAINING = new Set(["turn/start"]);
+/** Bound the replay table; responses normally clear entries immediately. */
+const MAX_REPLAYABLE_OFFICIAL_REQUESTS = 32;
+/** A replacement generation has to answer `initialize` before it can take frames. */
+const OFFICIAL_RECOVERY_READY_TIMEOUT_MS = 40_000;
+
+/** Resolves whether the gate reached `ready` within the budget. */
+function waitForOfficialReady(gate: OfficialWorkGate, timeoutMs: number): Promise<boolean> {
+  if (gate.phase === "ready") return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (value: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsubscribe();
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    timer.unref();
+    const unsubscribe = gate.subscribe(() => {
+      if (gate.phase === "ready") finish(true);
+    });
+  });
+}
 
 function officialThreadReadError(error: Record<string, unknown>): DelegationControlError {
   const message = typeof error.message === "string" ? error.message : "";
@@ -1014,6 +1069,9 @@ export class AppServerHost {
   #routeObservationTracker = new RequestRouteObservationTracker();
   #officialServerRequests = new Map<JsonRpcId, JsonRpcId>();
   #nextOfficialServerRequestId = 0;
+  #recoveringOfficialGeneration: Promise<boolean> | undefined;
+  /** Desktop frames still eligible for one replay after a native draining refusal. */
+  readonly #replayableOfficialRequests = new Map<unknown, Buffer<ArrayBufferLike>>();
   #sectionMoves: Promise<void> = Promise.resolve();
   #writer: OrderedWriter;
   /** Console requests share Desktop handling; their replies return to the console. */
@@ -1187,6 +1245,11 @@ export class AppServerHost {
         providerRouting,
         diagnosticOutput: this.#options.diagnosticOutput,
         permanentHome,
+        // A Host that owns its Scope keeps the Desktop client attached across a
+        // failed generation. Without recovery a single native exit (for example
+        // the upstream bootstrap killing a draining app-server) left every send
+        // failing until the application restarted.
+        recovery: {},
         createBackend: () =>
           createOwnedConnectionBackend(() =>
             options.createOfficialConnection
@@ -3653,17 +3716,142 @@ export class AppServerHost {
             params: { ...(isRecord(original.params) ? original.params : {}), ...options },
           });
       }
+      this.#rememberReplayable(request, frame);
       await this.#officialRuntime.sendFrame(frame);
       this.#markDesktopRequestAnswered(request.id);
       this.#scheduleThreadRenameFromQuestion(request);
-    } catch {
+    } catch (error) {
+      // 原生 draining 不是请求本身的错误：进程正在退出，必须先换一代再重放一次。
+      if (
+        REPLAYABLE_AFTER_DRAINING.has(request.method) &&
+        this.#replayableOfficialRequests.has(request.id) &&
+        (await this.#recoverOfficialGeneration(() => this.#replayDesktopFrame(request.id, frame)))
+      ) {
+        return;
+      }
       if (request.method === "turn/start") {
         this.#pendingOfficialTurnStarts.delete(request.id);
         this.#signalActiveWorkChanged();
       }
-      await this.#writer.json(
-        rpcError(request, -32001, "Official request failed; retry explicitly"),
-      );
+      this.#replayableOfficialRequests.delete(request.id);
+      // 保留原生正文：桌面据此显示真正原因，而不是一律“retry explicitly”。
+      // 渲染层只把 draining 当作可重试，其它原始错误照旧暴露。
+      await this.#writer.json(rpcError(request, -32001, errorMessage(error)));
+    }
+  }
+
+  /**
+   * 登记可重放的 Desktop 帧。只有用户回合的起点需要它：原生进程换代后
+   * 同一条 `turn/start` 仍然指向同一个 Thread，重放不会产生第二个 Thread。
+   */
+  #rememberReplayable(request: JsonRpcRequest, frame: Buffer<ArrayBufferLike>): void {
+    if (!REPLAYABLE_AFTER_DRAINING.has(request.method)) return;
+    if (
+      !this.#replayableOfficialRequests.has(request.id) &&
+      this.#replayableOfficialRequests.size >= MAX_REPLAYABLE_OFFICIAL_REQUESTS
+    ) {
+      const oldest = this.#replayableOfficialRequests.keys().next();
+      if (!oldest.done) this.#replayableOfficialRequests.delete(oldest.value);
+    }
+    this.#replayableOfficialRequests.set(request.id, frame);
+  }
+
+  /**
+   * 原生对一条仍在重放表里的 Desktop 请求回了 draining 错误响应。
+   * 换一代原生进程后重放同一帧；真正把错误交给桌面意味着用户必然看到
+   * 「提交消息时出错」，而这条错误本来就可以自愈。
+   *
+   * 返回 true 表示该响应已被接管（不得再转发给桌面）。
+   */
+  async #replayDrainedDesktopFrame(value: JsonValue): Promise<boolean> {
+    if (!isRecord(value) || "method" in value) return false;
+    const id = value.id;
+    if (typeof id !== "string" && typeof id !== "number") return false;
+    const frame = this.#replayableOfficialRequests.get(id);
+    if (frame === undefined) return false;
+    if (!isRecoverableOfficialFailure(value.error)) {
+      // 正常答复（或别的错误）意味着这一轮不再需要重放。
+      this.#replayableOfficialRequests.delete(id);
+      return false;
+    }
+    this.#replayableOfficialRequests.delete(id);
+    if (await this.#recoverOfficialGeneration(() => this.#replayDesktopFrame(id, frame)))
+      return true;
+    // 换代后仍失败：把原生正文交回桌面，至少显示真实原因。
+    await this.#writer.json({
+      ...(typeof value.jsonrpc === "string" ? { jsonrpc: value.jsonrpc } : {}),
+      id,
+      error: { code: -32001, message: officialErrorMessage(value.error) },
+    });
+    return true;
+  }
+
+  /**
+   * 换代后重放一条 Desktop 帧。退休的代际已经清掉 Host 侧的「进行中回合」登记，
+   * 重放前必须补回，否则桌面会把这一轮当成已结束（状态一直是 idle）。原先
+   * `turn/start` 处理里的线程改名也要补做，否则这一轮不参与自动标题。
+   */
+  async #replayDesktopFrame(id: unknown, frame: Buffer<ArrayBufferLike>): Promise<void> {
+    const value = parseJsonFrame(frame);
+    if (isRecord(value) && value.method === "turn/start" && isRecord(value.params)) {
+      const threadId = value.params.threadId;
+      if (typeof threadId === "string") {
+        this.#pendingOfficialTurnStarts.set(id, threadId);
+        const request = jsonRpcRequestSchema.safeParse(value);
+        if (request.success) this.#scheduleThreadRenameFromQuestion(request.data);
+      }
+    }
+    await this.#officialRuntime.sendFrame(frame);
+  }
+
+  /**
+   * 换代自愈：原生 draining / 代际退休都不是用户请求的错误。换一代原生进程并
+   * 等它就绪，然后重放一次；恢复本身失败时返回 false，调用方仍给出可见错误。
+   *
+   * 同一时刻只跑一次换代：一条 draining 往往同时命中多个在途请求，重复换代会让
+   * 每个请求各自重启一次原生进程。
+   */
+  async #recoverOfficialGeneration(replay: () => Promise<unknown>): Promise<boolean> {
+    let recovery = this.#recoveringOfficialGeneration;
+    if (!recovery) {
+      const current = this.#restartOfficialGeneration();
+      recovery = current;
+      this.#recoveringOfficialGeneration = current;
+      const clear = (): void => {
+        if (this.#recoveringOfficialGeneration === current)
+          this.#recoveringOfficialGeneration = undefined;
+      };
+      void current.then(clear, clear);
+    }
+    if (!(await recovery)) return false;
+    try {
+      await replay();
+      return true;
+    } catch (error) {
+      this.#diagnose(error);
+      return false;
+    }
+  }
+
+  /**
+   * Proves the old native generation exited, starts a replacement and waits until it
+   * can accept Desktop frames. `restart()` skips the automatic backoff, so a user
+   * message recovers immediately instead of after up to 30 s.
+   */
+  async #restartOfficialGeneration(): Promise<boolean> {
+    try {
+      await this.#officialRuntimeScope.restart();
+      if (
+        !(await waitForOfficialReady(
+          this.#officialRuntimeScope.gate,
+          OFFICIAL_RECOVERY_READY_TIMEOUT_MS,
+        ))
+      )
+        return false;
+      return this.#officialRuntimeScope.gate.phase === "ready";
+    } catch (recoveryError) {
+      this.#diagnose(recoveryError);
+      return false;
     }
   }
 
@@ -3683,6 +3871,8 @@ export class AppServerHost {
       this.#signalActiveWorkChanged();
       return;
     }
+    // 原生对可重放的 Desktop 请求回 draining：先换一代再重放，不把它当成用户失败。
+    if (await this.#replayDrainedDesktopFrame(parsed)) return;
     const observedAtMs = Date.now();
     this.#observeOfficialTurnStartResponse(parsed);
     let forwarded: JsonValue = parsed;
@@ -3824,7 +4014,16 @@ export class AppServerHost {
         capabilities: { experimentalApi: true },
       });
     }
-    return this.#officialRuntime.request(method, params);
+    const request = (): Promise<JsonObject> => this.#officialRuntime.request(method, params);
+    try {
+      return await request();
+    } catch (error) {
+      // 后台请求同样会因为原生代际退出而失败；换一代重放一次，别把可自愈的
+      // 失败当作业务错误抛给调用方（手机/控制台/委派都在走这条路）。
+      if (!isRecoverableOfficialFailure(error)) throw error;
+      if (!(await this.#recoverOfficialGeneration(request))) throw error;
+      return request();
+    }
   }
 
   async #listAutoArchiveOfficial(

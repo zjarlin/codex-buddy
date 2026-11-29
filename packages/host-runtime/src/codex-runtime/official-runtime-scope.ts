@@ -23,6 +23,8 @@ export interface OfficialRuntimeRecoveryOptions {
 
 const DEFAULT_RECOVERY_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000] as const;
 const DEFAULT_RECOVERY_STABLE_MS = 60_000;
+/** Bound on waiting for retired admissions before a forced restart. */
+const RESTART_IDLE_TIMEOUT_MS = 2_000;
 
 /** Process ownership shared by all AppServerHost clients in one Host deployment. */
 export class OfficialRuntimeScope {
@@ -38,6 +40,7 @@ export class OfficialRuntimeScope {
   #readyAt = 0;
   #recoveryAttempt = 0;
   #recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  #restarting: Promise<void> | undefined;
 
   constructor(
     input: Omit<OfficialRuntimeOwnerOptions, "gate"> & {
@@ -107,6 +110,51 @@ export class OfficialRuntimeScope {
       },
     );
     return starting;
+  }
+
+  /**
+   * Forces one new generation: proves the old exit, starts a backend and waits for
+   * readiness. Works with or without automatic recovery, so a client that observed a
+   * drained generation can heal itself instead of waiting for the backoff schedule.
+   */
+  restart(): Promise<void> {
+    // Several clients can notice the same drained generation; one replacement serves
+    // all of them, and a second concurrent stop/start pair would fight over the process.
+    const current = this.#restarting;
+    if (current) return current;
+    const restarting = this.#restart();
+    this.#restarting = restarting;
+    const clear = (): void => {
+      if (this.#restarting === restarting) this.#restarting = undefined;
+    };
+    void restarting.then(clear, clear);
+    return restarting;
+  }
+
+  async #restart(): Promise<void> {
+    if (this.#closed) throw new OfficialAdmissionError("unavailable");
+    this.#clearRecoveryTimer();
+    if (this.#starting) await this.#starting.catch(() => undefined);
+    // Re-arm the start path: the generation count, not this flag, is what clients see.
+    this.#started = false;
+    await this.owner.stop();
+    // Admissions still held by clients on the retired generation are released as
+    // their pending work fails. `start()` publishes ready synchronously, so starting
+    // while one remains would report "busy" and leave the gate unavailable forever.
+    await this.#waitForIdle(RESTART_IDLE_TIMEOUT_MS);
+    await this.start();
+  }
+
+  #waitForIdle(timeoutMs: number): Promise<void> {
+    if (!this.gate.busy) return Promise.resolve();
+    const deadline = Date.now() + timeoutMs;
+    return new Promise<void>((resolve) => {
+      const poll = (): void => {
+        if (!this.gate.busy || Date.now() >= deadline) resolve();
+        else setTimeout(poll, 10).unref();
+      };
+      poll();
+    });
   }
 
   attach(output: CodexRuntimeOutput, onBackendStopped?: () => void): OfficialClientSession {

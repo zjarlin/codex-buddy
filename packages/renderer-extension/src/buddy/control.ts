@@ -52,6 +52,7 @@ export function installBuddyControl(
   dispose(): void;
   refresh(): Promise<void>;
   refreshContext(): void;
+  repositionHeader(): void;
   setModelShortcutsView(view: ModelShortcutView | null, harnessId: string): void;
 } {
   const recovery = document.createElement("section");
@@ -99,6 +100,11 @@ export function installBuddyControl(
   return {
     refresh,
     refreshContext,
+    // 顶部入口跟随当前可见页的 header，与输入区面板的 Composer 归属无关：设置页
+    // 或项目列表没有 Composer，但仍有自己的 header。
+    repositionHeader() {
+      if (!disposed) interrupted.repositionHeader();
+    },
     setModelShortcutsView(view, nextHarnessId) {
       modelView = view;
       harnessId = nextHarnessId;

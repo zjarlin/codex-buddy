@@ -21,6 +21,7 @@ import {
   isConversationSubmissionReady,
   lockedPermissionMode,
   permissionModeSelectionLocked,
+  primaryComposerIndex,
   lateConversationTargetResolution,
   harnessAvailabilityDuringInspect,
   passiveHarnessAvailabilityAgents,
@@ -1513,6 +1514,38 @@ describe("Renderer Composer DOM behavior", () => {
     expect(isComposerModelWriteAllowed(["conversation", "pi-thread"])).toBe(false);
     expect(isComposerModelWriteAllowed(["conversation", "codex-thread"])).toBe(false);
     expect(isComposerModelWriteAllowed(null)).toBe(false);
+  });
+
+  it("anchors Host controls on the visible main Composer, not the first mounted one", () => {
+    // 每个标签页的 Composer 都常驻 DOM，只有当前页面的可见；右栏 side chat 也可同时可见。
+    expect(primaryComposerIndex([])).toBe(-1);
+    expect(
+      primaryComposerIndex([
+        { visible: false, lane: "main" },
+        { visible: false, lane: "main" },
+        { visible: true, lane: "main" },
+      ]),
+    ).toBe(2);
+    expect(
+      primaryComposerIndex([
+        { visible: false, lane: "main" },
+        { visible: true, lane: "side" },
+        { visible: true, lane: "main" },
+      ]),
+    ).toBe(2);
+    expect(
+      primaryComposerIndex([
+        { visible: false, lane: "main" },
+        { visible: true, lane: "side" },
+      ]),
+    ).toBe(1);
+    // 切换瞬间可能全部不可见：留在第一个已挂载的 Composer 上，避免面板反复卸载重建。
+    expect(
+      primaryComposerIndex([
+        { visible: false, lane: "main" },
+        { visible: false, lane: "side" },
+      ]),
+    ).toBe(0);
   });
 
   it("never writes the native Model while repeatedly switching existing conversations", () => {

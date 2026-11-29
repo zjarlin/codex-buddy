@@ -49,6 +49,9 @@ const testState = vi.hoisted(() => ({
     onModelShortcutsViewChange?: (view: unknown, harnessId: string) => void;
   },
   buddySetModelShortcutsView: vi.fn(),
+  buddyRefreshContext: vi.fn(),
+  buddyRepositionHeader: vi.fn(),
+  editors: null as null | { editor: Element; composer: Element }[],
 }));
 
 vi.mock("../src/auto-route-card/index.js", () => ({
@@ -198,7 +201,8 @@ vi.mock("../src/buddy/control.js", () => ({
     testState.buddyContext = getContext;
     return {
       refresh: vi.fn(async () => undefined),
-      refreshContext: vi.fn(),
+      refreshContext: testState.buddyRefreshContext,
+      repositionHeader: testState.buddyRepositionHeader,
       setModelShortcutsView: testState.buddySetModelShortcutsView,
       dispose: vi.fn(),
     };
@@ -212,7 +216,8 @@ vi.mock("../src/renderer-composer-dom.js", async (importOriginal) => {
   const original = await importOriginal<typeof RendererComposerDom>();
   return {
     ...original,
-    composerForEditor: () => testState.composer,
+    composerForEditor: (editor: Element) =>
+      testState.editors?.find((entry) => entry.editor === editor)?.composer ?? testState.composer,
     composerForElement: () => testState.composer,
     editorForElement: (element: Element) =>
       element === testState.editor || element === testState.composer ? testState.editor : null,
@@ -364,6 +369,32 @@ function emptyInspection() {
   };
 }
 
+/**
+ * 另一个标签页的 Composer。Desktop 让每个标签页的 Composer 常驻 DOM，只把非当前页
+ * 隐藏；这里用布局盒子的有无模拟同一件事。
+ */
+function secondaryComposer(): {
+  composer: Element;
+  editor: Element;
+  setVisible(visible: boolean): void;
+} {
+  let visible = false;
+  const editor = {
+    closest: (selector: string) =>
+      selector.includes("[data-codex-composer-root]") ? composer : null,
+  } as unknown as Element;
+  const composer = {
+    isConnected: true,
+    getClientRects: () => (visible ? [{}] : []),
+    matches: (selector: string) =>
+      selector.split(",").some((candidate) => candidate.trim() === "[data-codex-composer-root]"),
+    querySelectorAll: () => [],
+    querySelector: (selector: string) => (selector.includes("textarea") ? editor : null),
+    closest: () => null,
+  } as unknown as Element;
+  return { composer, editor, setVisible: (next) => (visible = next) };
+}
+
 function installFakeBrowser(languages: readonly string[] = ["en"]): void {
   const listeners = new EventTarget();
   class FakeElement {
@@ -413,6 +444,9 @@ function installFakeBrowser(languages: readonly string[] = ["en"]): void {
   testState.prewarmClears = 0;
   testState.composerControl = null;
   testState.buddySetModelShortcutsView = vi.fn();
+  testState.buddyRefreshContext = vi.fn();
+  testState.buddyRepositionHeader = vi.fn();
+  testState.editors = null;
   testState.notifyMutations = null;
   testState.animationFrames = [];
   const window_ = {
@@ -435,7 +469,10 @@ function installFakeBrowser(languages: readonly string[] = ["en"]): void {
     documentElement: {},
     body: {},
     activeElement: null,
-    querySelectorAll: (selector: string) => (selector.includes("textarea") ? [editor] : []),
+    querySelectorAll: (selector: string) =>
+      selector.includes("textarea")
+        ? (testState.editors?.map((entry) => entry.editor) ?? [editor])
+        : [],
     querySelector: () => null,
     addEventListener: vi.fn((type: string, listener: EventListener) => {
       testState.documentListeners.set(type, listener);
@@ -2318,4 +2355,62 @@ it("binds draft Git to the selected Host project and refreshes when the director
     cwd: undefined,
     client: local,
   });
+});
+
+it("moves the interrupted panel to the Composer of the tab that became visible", async () => {
+  installFakeBrowser();
+  const { installRendererBindingProbe } = await import("../src/renderer-binding-probe.js");
+  const probe = installRendererBindingProbe({ enabledAgents: ["codex"], defaultAgent: "codex" });
+  const notify = testState.notifyMutations;
+  assert(notify);
+  const scanAfterAttributeChange = () => {
+    notify([
+      {
+        type: "attributes",
+        target: testState.editor,
+        addedNodes: [],
+        removedNodes: [],
+      } as unknown as MutationRecord,
+    ]);
+    for (const callback of testState.animationFrames.splice(0)) callback(performance.now());
+  };
+
+  // 第二个标签页的 Composer 常驻 DOM 但不可见；挂载它会触发一次定位。
+  const first = { composer: testState.composer, visible: true };
+  const second = secondaryComposer();
+  testState.editors = [
+    { editor: testState.editor, composer: first.composer },
+    { editor: second.editor, composer: second.composer },
+  ];
+  scanAfterAttributeChange();
+  // 稳定状态：当前页仍是第一个 Composer，继续扫描不再搬动 DOM。
+  testState.buddyRefreshContext.mockClear();
+  scanAfterAttributeChange();
+  scanAfterAttributeChange();
+  expect(testState.buddyRefreshContext).not.toHaveBeenCalled();
+
+  // 顶部入口与 Composer 归属无关：每次扫描都跟随可见页的 header。
+  expect(testState.buddyRepositionHeader).toHaveBeenCalled();
+
+  // 切换标签页：原生只翻转两个 Composer 的可见性，不重新挂载。
+  first.visible = false;
+  second.setVisible(true);
+  Object.defineProperty(first.composer, "getClientRects", { value: () => [], configurable: true });
+  scanAfterAttributeChange();
+  expect(testState.buddyRefreshContext).toHaveBeenCalledTimes(1);
+
+  // 新页面成为当前页后再扫描不会重复搬动。
+  testState.buddyRefreshContext.mockClear();
+  scanAfterAttributeChange();
+  expect(testState.buddyRefreshContext).not.toHaveBeenCalled();
+
+  // 没有 Composer 的页面（设置、项目列表）保留输入区面板原位，但顶部入口仍跟随 header。
+  first.visible = false;
+  second.setVisible(false);
+  testState.buddyRefreshContext.mockClear();
+  testState.buddyRepositionHeader.mockClear();
+  scanAfterAttributeChange();
+  expect(testState.buddyRefreshContext).not.toHaveBeenCalled();
+  expect(testState.buddyRepositionHeader).toHaveBeenCalled();
+  probe.dispose();
 });

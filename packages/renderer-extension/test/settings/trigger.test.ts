@@ -23,6 +23,8 @@ class FakeElement {
   constructor(
     readonly tagName = "DIV",
     readonly height = 36,
+    readonly left = 0,
+    private readonly explicitWidth: number | null = null,
   ) {
     this.style.setProperty = (name: string, value: string) => {
       this.style[name] = value;
@@ -53,7 +55,21 @@ class FakeElement {
     this.listeners.get(name)?.({ stopPropagation: vi.fn() });
   }
   getBoundingClientRect(): DOMRect {
-    return { width: this.height > 0 ? 52 : 0, height: this.height } as DOMRect;
+    // 与真实 DOM 一致：隐藏的标签页既没有宽高，也就不会被当作可插入的锚点。
+    const width = this.explicitWidth ?? (this.height > 0 ? 52 : 0);
+    return {
+      left: this.left,
+      right: this.left + width,
+      top: 0,
+      bottom: this.height,
+      width,
+      height: this.height,
+    } as DOMRect;
+  }
+  contains(node: FakeElement | null): boolean {
+    if (!node) return false;
+    if (node === this) return true;
+    return this.children.some((child) => child.contains(node));
   }
   hasAttribute(name: string): boolean {
     return this.attributes.has(name);
@@ -68,6 +84,10 @@ class FakeElement {
     return child;
   }
   matches(selector: string): boolean {
+    // 逗号分隔的选择器组：任一分支命中即可（codexhost 注入控件选择器就是一组）。
+    if (selector.includes(",")) {
+      return selector.split(",").some((part) => this.matches(part.trim()));
+    }
     const match = /^([a-z]*)\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(
       selector.replace(/^:scope\s*>\s*/u, ""),
     );
@@ -84,6 +104,10 @@ class FakeElement {
     return this.querySelectorAll(selector)[0] ?? null;
   }
   querySelectorAll(selector: string): FakeElement[] {
+    // `:scope > x` 只匹配直接子节点；其余选择器按后代匹配。
+    if (selector.startsWith(":scope > ")) {
+      return this.children.filter((child) => child.matches(selector));
+    }
     return this.children.flatMap((child) => [
       ...(child.matches(selector) ? [child] : []),
       ...child.querySelectorAll(selector),
@@ -145,6 +169,74 @@ function createFakeRail(options: { visible?: boolean; destinations?: boolean } =
   return { rail, destinations, home, more, divider, plugins };
 }
 
+interface FakeLiveHeader {
+  hiddenHeader: FakeElement;
+  header: FakeElement;
+  startSlot: FakeElement;
+  endSlot: FakeElement;
+  toolbar: FakeElement;
+  actions: FakeElement;
+  nativeFocusArea: FakeElement;
+  nativeButton: FakeElement;
+  innerFocusArea: FakeElement;
+}
+
+// Live Desktop 26.1120: every tab keeps its own header in the DOM and hides the inactive ones
+// with `display: none !important`, so only one header has a layout box. The right-hand controls
+// live in a `data-app-shell-header-toolbar` -> `ms-auto` row whose outermost
+// `data-app-shell-focus-area` is the native action group.
+function createLiveHeader(): FakeLiveHeader {
+  const hiddenHeader = new FakeElement("HEADER", 0, 0, 0);
+  hiddenHeader.setAttribute("data-pip-obstacle", "app-shell-header");
+  const hiddenSlot = new FakeElement("DIV", 0, 0, 0);
+  hiddenSlot.setAttribute("data-app-shell-header-slot", "true");
+  hiddenHeader.append(hiddenSlot);
+
+  const header = new FakeElement("HEADER", 46, 0, 2056);
+  header.setAttribute("data-pip-obstacle", "app-shell-header");
+  const startSlot = new FakeElement("DIV", 36, 300, 800);
+  startSlot.setAttribute("data-app-shell-header-slot", "true");
+  const endSlot = new FakeElement("DIV", 46, 1500, 540);
+  endSlot.setAttribute("data-app-shell-header-slot", "true");
+  const toolbar = new FakeElement("DIV", 46, 1500, 540);
+  toolbar.setAttribute("data-app-shell-header-toolbar", "true");
+  const actions = new FakeElement("DIV", 46, 1500, 540);
+  const nativeFocusArea = new FakeElement("DIV", 26, 1918, 26);
+  nativeFocusArea.setAttribute("data-app-shell-focus-area", "true");
+  const nativeButton = new FakeElement("BUTTON", 26, 1918, 26);
+  const innerFocusArea = new FakeElement("DIV", 22, 1920, 22);
+  innerFocusArea.setAttribute("data-app-shell-focus-area", "true");
+  nativeButton.append(innerFocusArea);
+  nativeFocusArea.append(nativeButton);
+  actions.append(nativeFocusArea);
+  toolbar.append(actions);
+  endSlot.append(toolbar);
+  header.append(startSlot, endSlot);
+  return {
+    hiddenHeader,
+    header,
+    startSlot,
+    endSlot,
+    toolbar,
+    actions,
+    nativeFocusArea,
+    nativeButton,
+    innerFocusArea,
+  };
+}
+
+function stubLiveHeaderDocument(current: () => FakeElement[]): Document {
+  const document = {
+    createElement: (tag: string) => new FakeElement(tag.toUpperCase()),
+    querySelector: (selector: string) =>
+      selector === 'header[data-pip-obstacle="app-shell-header"]' ? (current()[0] ?? null) : null,
+    querySelectorAll: (selector: string) =>
+      selector === 'header[data-pip-obstacle="app-shell-header"]' ? current() : [],
+  } as unknown as Document;
+  vi.stubGlobal("document", document);
+  return document;
+}
+
 function stubSettingsHeaderDocument(): {
   document: Document;
   surface: FakeElement;
@@ -195,6 +287,156 @@ describe("Renderer settings navigation rail trigger", () => {
       expect(button.nextSibling).toBe(fixture.nativeActionGroup);
       button.dispatch("click");
       expect(opened).toHaveBeenCalledWith(button);
+    } finally {
+      control.dispose();
+    }
+  });
+
+  it("ignores hidden tab headers and mounts beside the visible header's native actions", () => {
+    const fixture = createLiveHeader();
+    const document = stubLiveHeaderDocument(() => [fixture.hiddenHeader, fixture.header]);
+    const control = installProvidersHeaderTrigger({
+      ownerDocument: document,
+      label: "多供应商配置",
+      onOpen: vi.fn(),
+    });
+    try {
+      expect(control.refresh()).toBe(true);
+      // 隐藏标签页的 header 宽度为 0，控件不能挂进去。
+      expect(fixture.hiddenHeader.children).toEqual([fixture.hiddenHeader.children[0]]);
+      // 只认最外层的 focus area：插到内层会被塞进原生按钮容器。
+      expect(fixture.actions.children.at(0)?.hasAttribute("data-codexhost-providers-trigger")).toBe(
+        true,
+      );
+      expect(fixture.actions.children.at(1)).toBe(fixture.nativeFocusArea);
+      expect(fixture.innerFocusArea.children).toEqual([]);
+    } finally {
+      control.dispose();
+    }
+  });
+
+  it("falls back to the rightmost visible slot when the header has no toolbar", () => {
+    const header = new FakeElement("HEADER", 46, 0, 2056);
+    header.setAttribute("data-pip-obstacle", "app-shell-header");
+    const startSlot = new FakeElement("DIV", 36, 300, 800);
+    startSlot.setAttribute("data-app-shell-header-slot", "true");
+    const endSlot = new FakeElement("DIV", 46, 1500, 540);
+    endSlot.setAttribute("data-app-shell-header-slot", "true");
+    header.append(startSlot, endSlot);
+    const document = stubLiveHeaderDocument(() => [header]);
+    const control = installProvidersHeaderTrigger({
+      ownerDocument: document,
+      label: "多供应商配置",
+      onOpen: vi.fn(),
+    });
+    try {
+      expect(control.refresh()).toBe(true);
+      expect(header.children.at(-1)).toBe(endSlot);
+      expect(header.children.at(-2)?.hasAttribute("data-codexhost-providers-trigger")).toBe(true);
+      expect(header.children.at(-2)?.parentElement).toBe(header);
+    } finally {
+      control.dispose();
+    }
+  });
+
+  it("anchors on the trailing toolbar row even when that row has no box", () => {
+    const header = new FakeElement("HEADER", 46, 0, 2056);
+    header.setAttribute("data-pip-obstacle", "app-shell-header");
+    const slot = new FakeElement("DIV", 46, 2016, 40);
+    slot.setAttribute("data-app-shell-header-slot", "end");
+    const toolbar = new FakeElement("DIV", 46, 520, 1490);
+    toolbar.setAttribute("data-app-shell-header-toolbar", "true");
+    const content = new FakeElement("DIV", 0, 528, 1474);
+    // 真实 Desktop 里这一行是 0×0，真正的按钮画在 slot 覆盖层中。
+    const actions = new FakeElement("DIV", 0, 0, 0);
+    toolbar.append(content, actions);
+    header.append(slot, toolbar);
+    const document = stubLiveHeaderDocument(() => [header]);
+    const control = installProvidersHeaderTrigger({
+      ownerDocument: document,
+      label: "多供应商配置",
+      onOpen: vi.fn(),
+    });
+    try {
+      expect(control.refresh()).toBe(true);
+      // 插在工具栏末尾动作行之前，由原生 flex 排版到右侧按钮组左边。
+      expect(toolbar.children[0]).toBe(content);
+      expect(toolbar.children[1]?.hasAttribute("data-codexhost-providers-trigger")).toBe(true);
+      expect(toolbar.children[2]).toBe(actions);
+    } finally {
+      control.dispose();
+    }
+  });
+
+  it("still mounts when the document stub only offers querySelector", () => {
+    const header = new FakeElement("HEADER", 46, 0, 2056);
+    header.setAttribute("data-pip-obstacle", "app-shell-header");
+    const slot = new FakeElement("DIV", 46, 400, 300);
+    slot.setAttribute("data-test-id", "header-shell-slot");
+    header.append(slot);
+    const document = {
+      createElement: (tag: string) => new FakeElement(tag.toUpperCase()),
+      querySelector: (selector: string) =>
+        selector === 'header[data-pip-obstacle="app-shell-header"]' ? header : null,
+    } as unknown as Document;
+    const control = installProvidersHeaderTrigger({
+      ownerDocument: document,
+      label: "多供应商配置",
+      onOpen: vi.fn(),
+    });
+    try {
+      expect(control.refresh()).toBe(true);
+      expect(header.children.at(0)?.hasAttribute("data-codexhost-providers-trigger")).toBe(true);
+      expect(header.children.at(1)).toBe(slot);
+    } finally {
+      control.dispose();
+    }
+  });
+
+  it("re-inserts the providers trigger when the native header reorders its own nodes", () => {
+    const fixture = createLiveHeader();
+    const document = stubLiveHeaderDocument(() => [fixture.header]);
+    const control = installProvidersHeaderTrigger({
+      ownerDocument: document,
+      label: "多供应商配置",
+      onOpen: vi.fn(),
+    });
+    try {
+      expect(control.refresh()).toBe(true);
+      const button = fixture.actions.children[0] as FakeElement;
+      // React 在动作组前插入了一个原生控件：`nextSibling` 不再是锚点时也要搬回去。
+      fixture.actions.insertBefore(new FakeElement("BUTTON"), fixture.nativeFocusArea);
+      expect(button.nextSibling).not.toBe(fixture.nativeFocusArea);
+      expect(control.refresh()).toBe(true);
+      expect(button.nextSibling).toBe(fixture.nativeFocusArea);
+    } finally {
+      control.dispose();
+    }
+  });
+
+  it("does not fight the recovery entry mounted right after the providers trigger", () => {
+    const fixture = createLiveHeader();
+    const document = stubLiveHeaderDocument(() => [fixture.header]);
+    const control = installProvidersHeaderTrigger({
+      ownerDocument: document,
+      label: "多供应商配置",
+      onOpen: vi.fn(),
+    });
+    try {
+      expect(control.refresh()).toBe(true);
+      // 恢复入口由 buddy 控制挂到 providers 之后、锚点之前。
+      const recovery = new FakeElement();
+      recovery.setAttribute("data-codexhost-recovery-trigger", "");
+      fixture.actions.insertBefore(recovery, fixture.nativeFocusArea);
+      const insert = vi.spyOn(fixture.actions, "insertBefore");
+      for (let index = 0; index < 20; index += 1) expect(control.refresh()).toBe(true);
+      // 两个自家控件互不认作“位置错了”，scan 不再改写 DOM。
+      expect(insert).not.toHaveBeenCalled();
+      expect(fixture.actions.children.slice(0, 3)).toEqual([
+        fixture.actions.children[0],
+        recovery,
+        fixture.nativeFocusArea,
+      ]);
     } finally {
       control.dispose();
     }

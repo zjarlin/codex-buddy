@@ -15,6 +15,7 @@ import { readRendererSpeechEnabled } from "./renderer-speech-preference.js";
 import { installRendererPendingConfirmations } from "./renderer-pending-confirmations.js";
 import { installRendererSidebarVisits } from "./renderer-sidebar-visits.js";
 import { installBuddyControl } from "./buddy/control.js";
+import { laneForComposer } from "./dual-lane/native.js";
 import {
   createInterruptedQueue,
   INTERRUPTED_QUEUE_STORAGE_KEY,
@@ -748,6 +749,22 @@ export function applyComposerModelWrite(
   if (target?.[0] === "conversation") return true;
   if (!isComposerModelWriteAllowed(target)) return false;
   return write();
+}
+
+/**
+ * Desktop 让每个标签页的 Composer 都常驻 DOM，只有当前页面那一个可见；右栏的
+ * side chat 同样可见，但它不是当前 Thread 的入口。优先“可见的主栏”，其次可见的
+ * 任意栏，最后回到第一个已挂载的 Composer —— 全部不可见时仍返回 0，避免面板在
+ * 切换瞬间被反复卸载重建。
+ */
+export function primaryComposerIndex(
+  candidates: readonly { visible: boolean; lane: "main" | "side" }[],
+): number {
+  if (candidates.length === 0) return -1;
+  const visibleMain = candidates.findIndex((entry) => entry.visible && entry.lane === "main");
+  if (visibleMain !== -1) return visibleMain;
+  const visible = candidates.findIndex((entry) => entry.visible);
+  return visible === -1 ? 0 : visible;
 }
 
 export function mutationMayAffectComposer(mutation: MutationRecord): boolean {
@@ -3551,6 +3568,40 @@ export function installRendererBindingProbe(
     void refreshCommands(mounted);
   };
 
+  const connectedComposers = (): MountedComposer[] =>
+    [...mountedByComposer.values()].filter(
+      (mounted) => isMountedComposer(mounted.composer) && mounted.control.root.isConnected,
+    );
+
+  // 切换标签页只翻转各页的可见性，Composer 不会重新挂载，因此挂载时的那次
+  // 定位不会再发生；这里只在“当前页面的 Composer”变化时才让恢复面板搬家，
+  // 避免每次布局扫描都重排 DOM。没有可见 Composer 的页面（设置、项目列表）
+  // 保留上一次位置，顶部恢复入口仍留在该页 header 内。
+  let placedComposer: Element | null = null;
+  const refreshBuddyPlacement = (): void => {
+    // 顶部入口每次扫描都跟到当前可见页的 header；输入区面板只在页面 Composer
+    // 变化时搬家，避免每次布局扫描都重排 DOM。
+    buddyControl?.repositionHeader();
+    const chosen = primaryComposer()?.composer ?? null;
+    // 全部标签页隐藏时 primaryComposer 仍会回退到第一个已挂载的 Composer。这类
+    // 页面（设置、项目列表）没有 Composer 可依附，保留面板原位。
+    const composer = chosen?.getClientRects().length ? chosen : null;
+    if (!composer || composer === placedComposer) return;
+    placedComposer = composer;
+    buddyControl?.refreshContext();
+  };
+
+  const primaryComposer = (): MountedComposer | null => {
+    const connected = connectedComposers();
+    const index = primaryComposerIndex(
+      connected.map((mounted) => ({
+        visible: mounted.composer.getClientRects().length > 0,
+        lane: laneForComposer(mounted.composer),
+      })),
+    );
+    return index === -1 ? null : (connected[index] ?? null);
+  };
+
   const scan = (): void => {
     scanScheduled = false;
     scanFrame = null;
@@ -3639,6 +3690,7 @@ export function installRendererBindingProbe(
       const composer = composerForEditor(editor);
       if (composer) mount(composer);
     }
+    refreshBuddyPlacement();
     const localState = hostHarnessAvailabilityState("local");
     if (
       (!localState.plugins && !localState.directoryError) ||
@@ -3951,6 +4003,8 @@ export function installRendererBindingProbe(
       "aria-hidden",
       "data-codex-composer-root",
       "data-above-composer-conversation-id",
+      // 标签页切换只改这个属性；不订阅它，输入区面板会一直挂在已隐藏的 Composer 上。
+      "data-app-shell-active-page",
       ...NATIVE_COMPOSER_REQUEST_ATTRIBUTES,
     ],
     characterData: true,
@@ -4074,14 +4128,9 @@ export function installRendererBindingProbe(
     },
   });
 
-  const connectedComposers = (): MountedComposer[] =>
-    [...mountedByComposer.values()].filter(
-      (mounted) => isMountedComposer(mounted.composer) && mounted.control.root.isConnected,
-    );
-
   buddyControl = installBuddyControl(
     () => {
-      const mounted = connectedComposers()[0];
+      const mounted = primaryComposer();
       if (
         !mounted ||
         controller.get(mounted.composer).agent !== "codex" ||

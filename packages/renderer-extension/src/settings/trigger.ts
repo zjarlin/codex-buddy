@@ -15,9 +15,21 @@ export const RENDERER_INJECTED_CONTROL_SELECTOR = `[${SETTINGS_TRIGGER_ATTRIBUTE
 export const SETTINGS_HEADER_SURFACE_SELECTOR =
   '[data-testid="app-shell-header-context-menu-surface"]';
 const SETTINGS_APPLICATION_HEADER_SELECTOR = 'header[data-pip-obstacle="app-shell-header"]';
-const SETTINGS_HEADER_SLOT_SELECTOR = ':scope > [data-test-id="header-shell-slot"]';
+/**
+ * Desktop 让每个标签页都保留自己的 header 与右侧控件槽；只有当前页面的那一份有
+ * 布局盒子。slot 有 `data-app-shell-header-slot` 与
+ * `data-test-id="header-shell-slot"` 两种发布属性，都按 header 的直接子节点识别。
+ */
+const SETTINGS_HEADER_SLOT_SELECTORS = [
+  ":scope > [data-app-shell-header-slot]",
+  ':scope > [data-test-id="header-shell-slot"]',
+] as const;
 const SETTINGS_HEADER_NATIVE_ACTION_GROUP_SELECTOR =
   ':scope > [data-app-shell-header-obstacle="true"]';
+/** 标题栏把右侧控件收进 toolbar，末尾是 `ms-auto` 排列的原生动作组。 */
+const SETTINGS_HEADER_TOOLBAR_SELECTOR = "[data-app-shell-header-toolbar]";
+/** 标题栏右侧的原生控件焦点区；插在它前面等于紧贴原生动作组左侧。 */
+const HEADER_FOCUS_AREA_SELECTOR = "[data-app-shell-focus-area]";
 const SETTINGS_RAIL_SELECTOR = "nav[data-app-navigation-rail]";
 const SETTINGS_RAIL_DESTINATION_SELECTOR = "[data-sidebar-destination]";
 const UPDATE_ACCENT = "#3b82f6";
@@ -128,35 +140,94 @@ function measuredBounds(element: Element): RendererSettingsBounds {
   };
 }
 
-function findNativeHeaderActionGroup(header: HTMLElement): HTMLElement | null {
+/** 被隐藏的标签页 header 宽度为 0，不能作为插入点。 */
+function visibleApplicationHeader(ownerDocument: Document): HTMLElement | null {
+  const headers =
+    typeof ownerDocument.querySelectorAll === "function"
+      ? [...ownerDocument.querySelectorAll<HTMLElement>(SETTINGS_APPLICATION_HEADER_SELECTOR)]
+      : [];
+  if (headers.length === 0) {
+    // 只提供 `querySelector` 的最小桩环境（单测）仍按单个 header 处理。
+    const single = ownerDocument.querySelector<HTMLElement>(SETTINGS_APPLICATION_HEADER_SELECTOR);
+    return single && isVisible(single) ? single : null;
+  }
+  const visible = headers.filter(isVisible);
+  return visible[0] ?? null;
+}
+
+/** 识别两种 slot 属性写法，只取直接子节点并丢掉没有布局盒子的隐藏页。 */
+function visibleHeaderSlots(header: HTMLElement): HTMLElement[] {
+  return SETTINGS_HEADER_SLOT_SELECTORS.flatMap((selector) => [
+    ...header.querySelectorAll<HTMLElement>(selector),
+  ]).filter(isVisible);
+}
+
+/**
+ * 原生动作组的锚点，按下列顺序尝试：
+ * 1. header 把动作组发布成 surface 下的 obstacle 子节点；
+ * 2. 可见 slot 里最外层的 focus area 就是动作组起点，插在它前面即与其左对齐；
+ * 3. 再退回标题栏 toolbar 末尾的动作组。
+ */
+function findNativeHeaderTrailingAnchor(header: HTMLElement): Element | null {
   const surface = header.querySelector<HTMLElement>(SETTINGS_HEADER_SURFACE_SELECTOR);
-  if (!surface) return null;
-  const groups = [
-    ...surface.querySelectorAll<HTMLElement>(SETTINGS_HEADER_NATIVE_ACTION_GROUP_SELECTOR),
-  ];
-  return groups.at(-1) ?? null;
+  if (surface) {
+    const groups = [
+      ...surface.querySelectorAll<HTMLElement>(SETTINGS_HEADER_NATIVE_ACTION_GROUP_SELECTOR),
+    ];
+    const group = groups.at(-1) ?? null;
+    if (group?.parentElement) return group;
+  }
+  const slot = visibleHeaderSlots(header).toSorted(
+    (left, right) => measuredBounds(right).left - measuredBounds(left).left,
+  )[0];
+  // 只认最外层的焦点区：右侧控件内部还有一层按钮自己的焦点区，插到那里会被塞进
+  // 原生按钮容器里。取“没有可见焦点区祖先”的那一个，就是动作组的起点。
+  const focusAreas = [
+    ...(slot?.querySelectorAll<HTMLElement>(HEADER_FOCUS_AREA_SELECTOR) ?? []),
+  ].filter(isVisible);
+  const focusArea = focusAreas.find(
+    (candidate) => !focusAreas.some((other) => other !== candidate && other.contains(candidate)),
+  );
+  if (focusArea?.parentElement && focusArea.parentElement !== slot) return focusArea;
+  const toolbar = [...header.querySelectorAll<HTMLElement>(SETTINGS_HEADER_TOOLBAR_SELECTOR)].find(
+    isVisible,
+  );
+  // 末尾那一行（`ms-auto` 动作组）自己可能没有布局盒子，因为真正的按钮画在 slot
+  // 覆盖层里；这里只按顺序取最后一个子节点，插进 toolbar 后由 flex 正常排版。
+  return [...(toolbar?.children ?? [])].at(-1) ?? null;
+}
+
+/**
+ * 恢复入口等 codexhost 控件会紧跟在 providers 按钮之后、锚点之前。判断“是否已经在
+ * 锚点前”时要跳过这些自家控件，否则两个控件会把对方当成“位置错了”，每次 scan 都
+ * 互相搬家，形成 DOM churn。
+ */
+function precedesAnchorThroughInjectedControls(
+  button: HTMLElement,
+  before: ChildNode | null,
+): boolean {
+  let cursor = button.nextSibling;
+  while (cursor && isRendererInjectedControl(cursor)) cursor = cursor.nextSibling;
+  return cursor === before;
+}
+
+function isRendererInjectedControl(node: Node): boolean {
+  const matches = (node as Partial<Element>).matches;
+  return typeof matches === "function" && matches.call(node, RENDERER_INJECTED_CONTROL_SELECTOR);
 }
 
 export function findRendererSettingsHeaderInsertionPoint(
   ownerDocument: Document,
 ): RendererSettingsHeaderInsertionPoint | null {
-  const header = ownerDocument.querySelector<HTMLElement>(SETTINGS_APPLICATION_HEADER_SELECTOR);
+  const header = visibleApplicationHeader(ownerDocument);
   if (!header) return null;
 
-  const headerBounds = measuredBounds(header);
-  if (headerBounds.width <= 0 || headerBounds.height <= 0) return null;
+  const anchor = findNativeHeaderTrailingAnchor(header);
+  if (anchor?.parentElement) return { parent: anchor.parentElement, before: anchor };
 
-  const nativeActionGroup = findNativeHeaderActionGroup(header);
-  if (nativeActionGroup?.parentElement) {
-    return { parent: nativeActionGroup.parentElement, before: nativeActionGroup };
-  }
-
-  const endSlot = [...header.querySelectorAll<HTMLElement>(SETTINGS_HEADER_SLOT_SELECTOR)]
-    .filter((slot) => {
-      const bounds = measuredBounds(slot);
-      return bounds.width > 0 && bounds.height > 0;
-    })
-    .toSorted((left, right) => measuredBounds(right).left - measuredBounds(left).left)[0];
+  const endSlot = visibleHeaderSlots(header).toSorted(
+    (left, right) => measuredBounds(right).left - measuredBounds(left).left,
+  )[0];
   return endSlot ? { parent: header, before: endSlot } : null;
 }
 
@@ -654,7 +725,10 @@ export function installProvidersHeaderTrigger(options: {
         button.remove();
         return false;
       }
-      if (button.parentElement !== point.parent) {
+      if (
+        button.parentElement !== point.parent ||
+        !precedesAnchorThroughInjectedControls(button, point.before)
+      ) {
         point.parent.insertBefore(button, point.before);
       }
       return true;

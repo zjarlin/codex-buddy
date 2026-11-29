@@ -6,6 +6,10 @@ import {
 } from "@codexhost/shared-contracts";
 import { verifyNativeCodexThread } from "./renderer-native-thread.js";
 import { isUnsupportedMethod } from "./renderer-request-sender.js";
+import {
+  replayTurnStartAfterDrain,
+  type RemoteAppServerControl,
+} from "./renderer-ssh-app-server.js";
 
 const THREAD_STEERING_INSPECT_METHOD = "codexhost/thread/steering/inspect";
 const THREAD_OWNERSHIP_LIST_METHOD = "codexhost/thread/ownership/list";
@@ -141,6 +145,19 @@ async function preserveQueuedFollowUps(
 }
 
 /**
+ * 远端项目的 `turn/start` 直穿 Desktop 原生 SSH，本机 Host 不在链路上，只有这里能自愈。
+ * 命中 draining 时先结束远端那一代原生进程、等新一代就绪，再把同一条请求重放一次。
+ */
+export interface DrainedTurnRecovery {
+  hostId: string;
+  control: RemoteAppServerControl;
+  isCurrent(): boolean;
+  /** 只给测试注入等待/时钟；生产不传，用真实定时器。 */
+  sleep?(ms: number): Promise<void>;
+  now?(): number;
+}
+
+/**
  * For a steer the Host delivers as a new Turn, use Desktop's normal start presentation BEFORE it
  * creates an old-Turn steering Item. Only this operation's outgoing start RPC becomes steer; Host
  * owns stop/wait/start. Official Threads and native same-Turn steering keep Desktop's own steer.
@@ -149,6 +166,7 @@ export function installRendererExternalSteering(
   target: unknown,
   sendTurnStart?: (params: unknown, send: (params: unknown) => unknown) => unknown,
   prepareTurnInput?: (params: unknown) => unknown,
+  recovery?: DrainedTurnRecovery | null,
 ): (() => void) | null {
   if (!isManager(target)) return null;
   const manager = target;
@@ -163,10 +181,8 @@ export function installRendererExternalSteering(
   >();
   let disposed = false;
 
-  const send: RendererMethod = function (method, params, options) {
-    if ((method === "turn/start" || method === "turn/steer") && prepareTurnInput) {
-      params = prepareTurnInput(params);
-    }
+  // 真正的发送路径：远端只要在这一层之外再加一道“draining 后复位并重放”就够了。
+  const dispatch: RendererMethod = function (method, params, options) {
     const messageId = isRecord(params) ? params.clientUserMessageId : null;
     const route =
       typeof messageId === "string" && isRecord(params)
@@ -231,6 +247,32 @@ export function installRendererExternalSteering(
           itemsView: "full",
         },
       };
+    });
+  };
+
+  const send: RendererMethod = function (method, params, options) {
+    if ((method === "turn/start" || method === "turn/steer") && prepareTurnInput) {
+      params = prepareTurnInput(params);
+    }
+    if (method !== "turn/start" || !recovery) return dispatch(method, params, options);
+    // 请求只准备一次；复位后重放的仍是同一份输入（同一个 clientUserMessageId）。
+    const input = params;
+    const threadId = isRecord(input) ? input.threadId : null;
+    return replayTurnStartAfterDrain({
+      hostId: recovery.hostId,
+      control: recovery.control,
+      isCurrent: recovery.isCurrent,
+      attempt: () => Promise.resolve(dispatch(method, input, options)),
+      ...(recovery.sleep
+        ? { sleep: (ms: number) => recovery.sleep?.(ms) ?? Promise.resolve() }
+        : {}),
+      ...(recovery.now ? { now: () => recovery.now?.() ?? Date.now() } : {}),
+      ...(typeof threadId === "string" && threadId
+        ? {
+            resume: () =>
+              Promise.resolve(originalSend.call(manager, "thread/resume", { threadId })),
+          }
+        : {}),
     });
   };
 

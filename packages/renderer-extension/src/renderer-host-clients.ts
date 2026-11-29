@@ -15,6 +15,7 @@ import {
   GIT_WORKFLOW_STATUS_METHOD,
   REMOTE_PROJECTS_INSPECT_METHOD,
   REMOTE_PROJECTS_SYNC_METHOD,
+  BUDDY_HEALTH_METHOD,
   sshGitMethods,
 } from "@codexhost/shared-contracts";
 import {
@@ -32,6 +33,7 @@ import {
 import { createRendererSshGitSender } from "./renderer-ssh-git.js";
 import { createRendererSshAutoModelRoutesSender } from "./renderer-ssh-auto-model-routes.js";
 import { createRendererSshRemoteProjectsSender } from "./renderer-ssh-remote-projects.js";
+import { createRemoteAppServerControl } from "./renderer-ssh-app-server.js";
 import { installRendererThreadArchive } from "./renderer-thread-archive.js";
 
 import { createRemoteAttachmentSender } from "./renderer-remote-attachments.js";
@@ -134,6 +136,8 @@ export function createRendererHostClients(
         : target.sendRequest(method, params, options);
     };
     let send = sendRequest;
+    // 远端原生连接专用的复位通道；本机 Host 自己就会换代，不需要它。
+    let appServer: ReturnType<typeof createRemoteAppServerControl> | null = null;
     if (route.hostId !== "local" && !route.hostId.startsWith("remote-control:")) {
       const ssh = {
         hostId: route.hostId,
@@ -178,6 +182,14 @@ export function createRendererHostClients(
         }
         return result;
       };
+      // 远端原生连接没有 `codexhost/*` 扩展方法；健康检查属于本机网关能力，按 translate /
+      // speech 的同一规则回退到本机 Host，否则面板会一直报“不支持自动续接”。
+      appServer = createRemoteAppServerControl({
+        hostId: route.hostId,
+        // 远端原生连接上没有 `codexhost/*`；复位/探测必须交给本机 Host 的 SSH 执行服务。
+        sendLocal: ssh.sendLocal,
+        isCurrent,
+      });
       const gitMethods = new Set<string>(sshGitMethods);
       send = (method, params, options) => {
         if (route.supportsHostExtensions !== true) {
@@ -189,7 +201,8 @@ export function createRendererHostClients(
           method === BUDDY_TRANSLATE_METHOD ||
           method === BUDDY_TRANSLATE_BATCH_METHOD ||
           method === BUDDY_TRANSLATE_IMAGE_METHOD ||
-          method === BUDDY_SPEECH_METHOD
+          method === BUDDY_SPEECH_METHOD ||
+          method === BUDDY_HEALTH_METHOD
         ) {
           return gatewayRequest(method, params, options);
         }
@@ -283,6 +296,14 @@ export function createRendererHostClients(
               route.hostId,
               () => !disposed && readRouting()?.forHost(route.hostId) === route,
             ),
+            // 远端原生连接只有在渲染层才能自愈：本机 Host 不在它的 turn/start 链路上。
+            appServer
+              ? {
+                  hostId: route.hostId,
+                  control: appServer,
+                  isCurrent: () => !disposed && readRouting()?.forHost(route.hostId) === route,
+                }
+              : null,
           ),
         () => installRendererManualCompaction(target, route.hostId, messages),
       ]) {

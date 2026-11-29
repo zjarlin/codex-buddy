@@ -16,6 +16,7 @@ import {
   TURN_ACTION_EXECUTE_METHOD,
 } from "@codexhost/shared-contracts";
 import { SshGitWorkspaces, type GitWorkspaceServices } from "./ssh-git.js";
+import { SshAppServerService } from "./ssh-app-server.js";
 import { discoverChildRepositories } from "./git-child-repositories.js";
 import { GitRepositoryLinks } from "./git-repository-links.js";
 import { listGitRepositoryDirectories } from "./git-repository-directories.js";
@@ -29,6 +30,8 @@ import {
   projectWorkspaceOpenParamsSchema,
   SSH_GIT_METHOD,
   sshGitParamsSchema,
+  SSH_APP_SERVER_METHOD,
+  sshAppServerParamsSchema,
   GIT_REPOSITORIES_METHOD,
   GIT_REPOSITORY_LINK_METHOD,
   GIT_REPOSITORY_UNLINK_METHOD,
@@ -1050,6 +1053,7 @@ export class AppServerHost {
   readonly #gitWorkspace = new GitWorkspace();
   readonly #gitRepositoryLinks: GitRepositoryLinks;
   readonly #sshGit: SshGitWorkspaces;
+  readonly #sshAppServer: SshAppServerService;
   readonly #gitWorkflow: ProjectGitWorkflow;
   readonly #turnActions: TurnActions;
   readonly #turnActionPlanModes = new Map<string, boolean>();
@@ -1226,6 +1230,7 @@ export class AppServerHost {
       diagnose: (error) => this.#diagnose(error),
     });
     this.#sshGit = new SshGitWorkspaces(permanentHome, environment);
+    this.#sshAppServer = new SshAppServerService(environment);
     this.#gitRepositoryLinks = new GitRepositoryLinks(
       permanentHome,
       (cwd) => this.#gitWorkspace.root(cwd),
@@ -2734,6 +2739,10 @@ export class AppServerHost {
     }
     if (request.method === SSH_GIT_METHOD) {
       this.#dispatchDesktopRequest(() => this.#handleSshGitRequest(request));
+      return;
+    }
+    if (request.method === SSH_APP_SERVER_METHOD) {
+      this.#dispatchDesktopRequest(() => this.#handleSshAppServerRequest(request));
       return;
     }
     if (
@@ -5941,6 +5950,25 @@ export class AppServerHost {
       await this.#writer.json(rpcEnvelope(request, { result: jsonValueSchema.parse(result) }));
     } catch (error) {
       await this.#writer.json(rpcError(request, -32094, errorMessage(error).slice(0, 2000)));
+    }
+  }
+
+  /**
+   * 远端项目的对话直连 Desktop 原生 SSH，本机 Host 不在 `turn/start` 链路上，无法像
+   * 本机原生连接那样换代重放。唯一能自愈的位置是渲染层：它看到 draining 后调这里，
+   * 由本机 Host 经已保存的 SSH 连接把远端已经 draining 的那一代进程结束掉，让 Desktop
+   * 的引导脚本拉起新一代，再由渲染层重放原请求。
+   */
+  async #handleSshAppServerRequest(request: JsonRpcRequest): Promise<void> {
+    try {
+      const input = sshAppServerParamsSchema.parse(request.params);
+      const result =
+        input.action === "reset"
+          ? await this.#sshAppServer.reset(input.hostId)
+          : await this.#sshAppServer.probe(input.hostId);
+      await this.#writer.json(rpcEnvelope(request, { result: jsonValueSchema.parse(result) }));
+    } catch (error) {
+      await this.#writer.json(rpcError(request, -32095, errorMessage(error).slice(0, 2000)));
     }
   }
 

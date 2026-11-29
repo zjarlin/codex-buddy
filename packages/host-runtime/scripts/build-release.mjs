@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 
 import { build as esbuildBuild } from "esbuild";
 import { buildAutoModelRoutesWorker } from "./build-auto-model-routes-worker.mjs";
+import { buildSshAppServerWorker } from "./build-ssh-app-server-worker.mjs";
 import { buildSshGitMessageWorker } from "./build-ssh-git-message-worker.mjs";
 import { buildSshRemoteProjectsWorker } from "./build-ssh-remote-projects-worker.mjs";
 
@@ -93,11 +94,13 @@ export function auditHostBundleSource(source) {
 
 export async function buildReleaseHostBundle({ repositoryRoot, outputPath }) {
   await mkdir(path.dirname(outputPath), { recursive: true });
-  const [autoRoutesWorker, sshGitMessageWorker, sshRemoteProjectsWorker] = await Promise.all([
-    buildAutoModelRoutesWorker(repositoryRoot),
-    buildSshGitMessageWorker(repositoryRoot),
-    buildSshRemoteProjectsWorker(repositoryRoot),
-  ]);
+  const [autoRoutesWorker, sshAppServerWorker, sshGitMessageWorker, sshRemoteProjectsWorker] =
+    await Promise.all([
+      buildAutoModelRoutesWorker(repositoryRoot),
+      buildSshAppServerWorker(repositoryRoot),
+      buildSshGitMessageWorker(repositoryRoot),
+      buildSshRemoteProjectsWorker(repositoryRoot),
+    ]);
   const result = await esbuildBuild({
     absWorkingDir: repositoryRoot,
     entryPoints: ["packages/host-runtime/src/release-main.ts"],
@@ -114,6 +117,7 @@ export async function buildReleaseHostBundle({ repositoryRoot, outputPath }) {
     charset: "utf8",
     define: {
       __CODEXHOST_SSH_AUTO_MODEL_ROUTES_WORKER__: JSON.stringify(autoRoutesWorker),
+      __CODEXHOST_SSH_APP_SERVER_WORKER__: JSON.stringify(sshAppServerWorker),
       __CODEXHOST_SSH_GIT_MESSAGE_WORKER__: JSON.stringify(sshGitMessageWorker),
       __CODEXHOST_SSH_REMOTE_PROJECTS_WORKER__: JSON.stringify(sshRemoteProjectsWorker),
     },

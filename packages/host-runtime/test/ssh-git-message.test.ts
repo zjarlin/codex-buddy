@@ -81,7 +81,7 @@ it("reads models and generates a message from the remote Codex home and Git work
 });
 
 it("sends only the fixed Git message worker through the saved SSH connection", async () => {
-  const execute = vi.fn(async (input: { arguments: string[]; source: string }) => {
+  const execute = vi.fn(async (input: { arguments: string[]; source: string; request: string }) => {
     expect(input.arguments.slice(0, -1)).toEqual([
       "-T",
       "-o",
@@ -92,7 +92,11 @@ it("sends only the fixed Git message worker through the saved SSH connection", a
       "SendEnv=-*",
       "saved-remote",
     ]);
-    expect(input.arguments.at(-1)).toMatch(/^node --input-type=module - '[A-Za-z0-9+/=]+'$/u);
+    // 请求体不能进命令行：远端 shell 的单参数上限只有 128 KiB。
+    expect(input.arguments.at(-1)).toBe("node --input-type=module -");
+    expect(JSON.parse(Buffer.from(input.request, "base64").toString("utf8"))).toEqual({
+      kind: "models",
+    });
     expect(input.source).toBe("fixed-worker");
     return JSON.stringify({
       models: [
@@ -134,20 +138,20 @@ it("executes the bundled worker with only remote Codex configuration and credent
   );
   const { buildSshGitMessageWorker } = await import("../scripts/build-ssh-git-message-worker.mjs");
   const source = await buildSshGitMessageWorker(process.cwd());
-  const child = spawn(
-    process.execPath,
-    ["--input-type=module", "-", Buffer.from('{"kind":"models"}').toString("base64")],
-    {
-      cwd: fixture.cwd,
-      env: { ...fixture.environment, OPENAI_API_KEY: "local-only-token" },
-      stdio: ["pipe", "pipe", "pipe"],
-    },
-  );
+  const child = spawn(process.execPath, ["--input-type=module", "-"], {
+    cwd: fixture.cwd,
+    env: { ...fixture.environment, OPENAI_API_KEY: "local-only-token" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
   const output: Buffer[] = [];
   const errors: Buffer[] = [];
   child.stdout.on("data", (chunk: Buffer) => output.push(chunk));
   child.stderr.on("data", (chunk: Buffer) => errors.push(chunk));
-  child.stdin.end(source);
+  child.stdin.end(
+    `globalThis.__CODEXHOST_GIT_MESSAGE_REQUEST__=${JSON.stringify(
+      Buffer.from('{"kind":"models"}').toString("base64"),
+    )};\n${source}`,
+  );
   const code = await new Promise<number | null>((resolve, reject) => {
     child.on("error", reject);
     child.on("close", resolve);
@@ -160,4 +164,46 @@ it("executes the bundled worker with only remote Codex configuration and credent
   });
   expect(requests).toEqual([{ url: "/v1/models", authorization: "Bearer remote-only-token" }]);
   expect(source).not.toContain("remote-only-token");
+});
+
+it("keeps a large workspace snapshot out of the SSH command line", async () => {
+  // 大仓库的 status 序列化后轻易超过 128 KiB；这条用例钉住「请求体只走 stdin」。
+  const changes = Array.from({ length: 4_000 }, (_, index) => ({
+    path: `src/modules/feature-${index}/component-with-long-name-${index}.ts`,
+    indexStatus: " ",
+    workTreeStatus: "M",
+    staged: false,
+    unstaged: true,
+    untracked: false,
+    conflicted: false,
+    submodule: null,
+  }));
+  const status = {
+    workspace: "/remote/project",
+    branch: "main",
+    detached: false,
+    head: "a".repeat(40),
+    upstream: "origin/main",
+    ahead: 0,
+    behind: 0,
+    changes,
+    submodules: [],
+    warnings: [],
+    operation: null,
+    conflicts: [],
+  };
+  let captured: { arguments: string[]; source: string; request: string } | undefined;
+  const execute = vi.fn(async (input: { arguments: string[]; source: string; request: string }) => {
+    captured = input;
+    return JSON.stringify("b".repeat(64));
+  });
+  const service = new SshGitMessageService(
+    { arguments: ["saved-remote"], authority: "saved-remote" },
+    process.env,
+    { execute, workerSource: async () => "fixed-worker" },
+  );
+  await expect(service.messageRevision(status)).resolves.toBe("b".repeat(64));
+  expect(captured?.request.length).toBeGreaterThan(131_072);
+  expect(captured?.arguments.at(-1)).toBe("node --input-type=module -");
+  for (const argument of captured?.arguments ?? []) expect(argument.length).toBeLessThan(131_072);
 });

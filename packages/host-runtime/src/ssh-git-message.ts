@@ -17,10 +17,14 @@ type Request =
   | { kind: "generate"; cwd: string; model: string; paths: readonly string[] }
   | { kind: "revision"; status: GitWorkspaceStatus };
 
+// 远端 node 直接从 stdin 读取 Worker 源码（`--input-type=module -`），所以请求体以一行
+// 全局赋值拼在源码前面一起送进去。它不能放进 ssh 命令行参数：Linux 单参数上限 128 KiB，
+// 大仓库的 status 轻易超过（远端直接 "Argument list too long"）。
 type Execute = (input: {
   arguments: string[];
   environment: NodeJS.ProcessEnv;
   source: string;
+  request: string;
 }) => Promise<string>;
 
 const execute: Execute = (input) =>
@@ -48,7 +52,10 @@ const execute: Execute = (input) =>
       if (code !== 0) reject(new Error("SSH Git message request failed"));
       else resolve(Buffer.concat(chunks).toString("utf8"));
     });
-    child.stdin.end(input.source);
+    // 请求体作为一行全局赋值拼在 Worker 源码前，随源码一起经 stdin 进入远端 node。
+    child.stdin.end(
+      `globalThis.__CODEXHOST_GIT_MESSAGE_REQUEST__=${JSON.stringify(input.request)};\n${input.source}`,
+    );
   });
 
 function workerSource(): Promise<string> {
@@ -103,6 +110,7 @@ export class SshGitMessageService {
 
   async #request(request: Request): Promise<unknown> {
     const source = await (this.options.workerSource ?? workerSource)();
+    // 请求体随源码经 stdin 送入（见上面 execute 的说明），命令行长度恒定。
     const payload = Buffer.from(JSON.stringify(request)).toString("base64");
     const stdout = await (this.options.execute ?? execute)({
       arguments: [
@@ -114,10 +122,11 @@ export class SshGitMessageService {
         "-o",
         "SendEnv=-*",
         ...this.connection.arguments,
-        `node --input-type=module - '${payload}'`,
+        "node --input-type=module -",
       ],
       environment: this.environment,
       source,
+      request: payload,
     });
     return JSON.parse(stdout);
   }

@@ -5,21 +5,24 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
 import type { GitWorkspaceStatus } from "@codexhost/shared-contracts";
+import { batchGitPaths } from "./git-path-batches.js";
 
 const execFileAsync = promisify(execFile);
 const contents = new Map<string, { stamp: string; hash: string }>();
 
 async function readStagedEntries(workspace: string, paths: string[]) {
   const entries = new Map<string, { mode: string; oid: string }>();
-  if (!paths.length) return entries;
-  const { stdout } = await execFileAsync(
-    "git",
-    ["-C", workspace, "ls-files", "--stage", "-z", "--", ...paths],
-    { timeout: 10_000, maxBuffer: 16 * 1024 * 1024 },
-  );
-  for (const row of stdout.split("\0")) {
-    const [, mode, oid, file] = /^(\d{6}) ([0-9a-f]+) 0\t([\s\S]+)$/u.exec(row) ?? [];
-    if (mode && oid && file) entries.set(file, { mode, oid });
+  // 同样受单参数上限约束：几万个文件时一次下发会让 git 起不来，按批读索引。
+  for (const batch of batchGitPaths(paths)) {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["-C", workspace, "ls-files", "--stage", "-z", "--", ...batch],
+      { timeout: 10_000, maxBuffer: 16 * 1024 * 1024 },
+    );
+    for (const row of stdout.split("\0")) {
+      const [, mode, oid, file] = /^(\d{6}) ([0-9a-f]+) 0\t([\s\S]+)$/u.exec(row) ?? [];
+      if (mode && oid && file) entries.set(file, { mode, oid });
+    }
   }
   return entries;
 }

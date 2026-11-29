@@ -49,10 +49,16 @@ export async function readSshGitMessageOnHost(
   );
 }
 
-// 独立 Worker 只从参数读取已验证的模型请求，标准输出不包含配置或上游错误。
+// 独立 Worker 只读取已编码的请求，标准输出不包含配置或上游错误。
+// 请求体来自随源码一起写入 stdin 的全局赋值，而不是 argv —— argv 单参数上限只有 128 KiB，
+// 大仓库的工作区快照会直接让远端 shell 报 "Argument list too long"。
+const encoded = (globalThis as { __CODEXHOST_GIT_MESSAGE_REQUEST__?: unknown })
+  .__CODEXHOST_GIT_MESSAGE_REQUEST__;
+
 if (process.argv[1] === "-") {
   try {
-    const request = JSON.parse(Buffer.from(process.argv[2] ?? "", "base64").toString("utf8"));
+    if (typeof encoded !== "string") throw new Error("Missing Git message request");
+    const request = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
     process.stdout.write(JSON.stringify(await readSshGitMessageOnHost(request)));
   } catch {
     process.stderr.write("Unable to process Git message request on SSH Host\n");

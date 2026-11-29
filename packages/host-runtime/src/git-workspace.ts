@@ -28,6 +28,7 @@ import { readConnection } from "@codexhost/buddy-engine";
 import { readGitContent, type GitContentFileSystem } from "./git-content.js";
 import { readGitSubmoduleStatus } from "./git-submodule-status.js";
 import { gitMessageChanges, readGitMessageRevision } from "./git-message-revision.js";
+import { batchGitPaths } from "./git-path-batches.js";
 
 const execFileAsync = promisify(execFile);
 const COMMAND_TIMEOUT_MS = 30_000;
@@ -663,9 +664,8 @@ export class GitWorkspace {
     return this.#mutation(cwd, ["stage", ...[...paths].sort()], async () => {
       const workspace = this.#absoluteWorkspace(cwd);
       const validated = paths.map((pathValue) => gitFilePathSchema.parse(pathValue));
-      if (validated.length > 0) {
-        await this.#run(workspace, ["add", "--", ...validated]);
-      }
+      for (const batch of batchGitPaths(validated))
+        await this.#run(workspace, ["add", "--", ...batch]);
       return this.#statusUnlocked(workspace);
     });
   }
@@ -674,9 +674,8 @@ export class GitWorkspace {
     return this.#mutation(cwd, ["unstage", ...[...paths].sort()], async () => {
       const workspace = this.#absoluteWorkspace(cwd);
       const validated = paths.map((pathValue) => gitFilePathSchema.parse(pathValue));
-      if (validated.length > 0) {
-        await this.#run(workspace, ["restore", "--staged", "--", ...validated]);
-      }
+      for (const batch of batchGitPaths(validated))
+        await this.#run(workspace, ["restore", "--staged", "--", ...batch]);
       return this.#statusUnlocked(workspace);
     });
   }
@@ -1066,23 +1065,38 @@ export class GitWorkspace {
       const tracked = changes
         .filter((change) => !change.staged && !change.untracked)
         .map((change) => change.path);
+      // 差异正文只截前 MESSAGE_INPUT_MAX_CHARS 个字符，按批取到最后一批时预算已经用完就停，
+      // 避免为用不到的内容逐个文件往返 SSH（未跟踪文件原本就是一次一个，最贵）。
+      let remaining = MESSAGE_INPUT_MAX_CHARS;
       const diffs: GitCommandResult[] = [];
-      if (staged.length) {
-        diffs.push(
-          await this.#run(workspace, [
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--no-color",
-            "--unified=3",
-            "--",
-            ...staged,
-          ]),
-        );
+      const take = (stdout: string) => {
+        remaining -= stdout.length;
+      };
+      for (const batch of batchGitPaths(staged)) {
+        if (remaining <= 0) break;
+        const result = await this.#run(workspace, [
+          "diff",
+          "--cached",
+          "--no-ext-diff",
+          "--no-color",
+          "--unified=3",
+          "--",
+          ...batch,
+        ]);
+        take(result.stdout);
+        diffs.push(result);
       }
-      if (tracked.length) diffs.push(await this.#diffUnlocked(workspace, undefined, tracked));
+      for (const batch of batchGitPaths(tracked)) {
+        if (remaining <= 0) break;
+        const result = await this.#diffUnlocked(workspace, undefined, batch);
+        take(result.stdout);
+        diffs.push(result);
+      }
       for (const change of changes.filter((entry) => entry.untracked)) {
-        diffs.push(await this.#untrackedDiff(workspace, change.path));
+        if (remaining <= 0) break;
+        const result = await this.#untrackedDiff(workspace, change.path);
+        take(result.stdout);
+        diffs.push(result);
       }
       const summary = changes
         .map(

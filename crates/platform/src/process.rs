@@ -719,6 +719,25 @@ fn windows_executable_key(path: &Path) -> String {
 }
 
 #[cfg(target_os = "windows")]
+pub fn descendant_executable_pair_exists(
+    root_process_id: u32,
+    parent_executable: &Path,
+    child_executable: &Path,
+) -> Result<bool, PlatformError> {
+    let entries = windows_process::process_entries()?;
+    let expected_parent = windows_executable_key(parent_executable);
+    let expected_child = windows_executable_key(child_executable);
+    Ok(entries.iter().any(|child| {
+        child.id != root_process_id
+            && child.parent_id != root_process_id
+            && windows_process::process_image_path(child.parent_id)
+                .is_ok_and(|path| windows_executable_key(&path) == expected_parent)
+            && windows_process::process_image_path(child.id)
+                .is_ok_and(|path| windows_executable_key(&path) == expected_child)
+    }))
+}
+
+#[cfg(target_os = "windows")]
 pub fn descendant_executable_exists(
     root_process_id: u32,
     executable: &Path,
@@ -755,10 +774,59 @@ pub fn descendant_executable_exists(
         .any(|process| process.executable == executable))
 }
 
+/// Requires a live parent -> child pair inside the root's subtree. Checking the
+/// two executables independently cannot tell a real Host Runtime chain from an
+/// unrelated pair of processes that happen to share the same images.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn descendant_executable_pair_exists(
+    root_process_id: u32,
+    parent_executable: &Path,
+    child_executable: &Path,
+) -> Result<bool, PlatformError> {
+    let snapshots = process_snapshots()?;
+    Ok(descendant_pair_exists_in_snapshots(
+        root_process_id,
+        parent_executable,
+        child_executable,
+        &snapshots,
+    ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn descendant_pair_exists_in_snapshots(
+    root_process_id: u32,
+    parent_executable: &Path,
+    child_executable: &Path,
+    snapshots: &[ProcessSnapshot],
+) -> bool {
+    let descendants = descendant_snapshots(&[root_process_id], snapshots);
+    descendants
+        .iter()
+        .filter(|child| child.executable == child_executable)
+        .any(|child| {
+            descendants.iter().any(|parent| {
+                parent.id == child.parent_id
+                    && parent.executable == parent_executable
+                    && parent.started_at_micros <= child.started_at_micros
+            })
+        })
+}
+
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub fn descendant_executable_exists(
     _root_process_id: u32,
     _executable: &Path,
+) -> Result<bool, PlatformError> {
+    Err(PlatformError::Unsupported(
+        "descendant process discovery currently supports Windows, macOS, and Linux only",
+    ))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+pub fn descendant_executable_pair_exists(
+    _root_process_id: u32,
+    _parent_executable: &Path,
+    _child_executable: &Path,
 ) -> Result<bool, PlatformError> {
     Err(PlatformError::Unsupported(
         "descendant process discovery currently supports Windows, macOS, and Linux only",
@@ -922,8 +990,9 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        ObservedProcessTree, ProcessSnapshot, desktop_process_tree_from_snapshots,
-        desktop_root_snapshots, process_snapshot, same_process_instance,
+        ObservedProcessTree, ProcessSnapshot, descendant_pair_exists_in_snapshots,
+        desktop_process_tree_from_snapshots, desktop_root_snapshots, process_snapshot,
+        same_process_instance,
     };
 
     fn snapshot(
@@ -939,6 +1008,67 @@ mod tests {
             executable: executable.into(),
             started_at_micros,
         }
+    }
+
+    #[test]
+    fn requires_the_host_runtime_node_to_be_a_child_of_the_shim() {
+        let shim = "/Applications/CodexBuddy.app/Contents/Resources/libexec/codexhost-shim";
+        let node = "/Applications/CodexBuddy.app/Contents/Resources/runtime/node";
+        let desktop = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT";
+        let utility = "/Applications/ChatGPT.app/Contents/Frameworks/Codex (Aperitif)";
+        // Desktop ships its own Node for Computer Use. A Desktop-wide search
+        // would accept this tree, which never runs the Host Runtime.
+        let unrelated_node = [
+            snapshot(10, 1, desktop, 100),
+            snapshot(11, 10, utility, 101),
+            snapshot(12, 11, shim, 102),
+            snapshot(13, 10, node, 103),
+        ];
+        assert!(!descendant_pair_exists_in_snapshots(
+            10,
+            Path::new(shim),
+            Path::new(node),
+            &unrelated_node
+        ));
+
+        // The real chain: the Shim owns the Host Runtime Node.
+        let chain = [
+            snapshot(10, 1, desktop, 100),
+            snapshot(11, 10, utility, 101),
+            snapshot(12, 11, shim, 102),
+            snapshot(13, 12, node, 103),
+        ];
+        assert!(descendant_pair_exists_in_snapshots(
+            10,
+            Path::new(shim),
+            Path::new(node),
+            &chain
+        ));
+
+        // A Node predating its Shim parent cannot be that parent's child.
+        let reused = [
+            snapshot(10, 1, desktop, 100),
+            snapshot(11, 10, shim, 200),
+            snapshot(12, 11, node, 150),
+        ];
+        assert!(!descendant_pair_exists_in_snapshots(
+            10,
+            Path::new(shim),
+            Path::new(node),
+            &reused
+        ));
+
+        // Nodes outside the observed Desktop root are ignored.
+        assert!(!descendant_pair_exists_in_snapshots(
+            10,
+            Path::new(shim),
+            Path::new(node),
+            &[
+                snapshot(10, 1, desktop, 100),
+                snapshot(20, 1, shim, 101),
+                snapshot(21, 20, node, 102),
+            ]
+        ));
     }
 
     #[test]

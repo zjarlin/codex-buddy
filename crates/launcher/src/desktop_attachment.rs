@@ -9,7 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codexhost_platform::{
-    DesktopInstallation, descendant_executable_exists, desktop_root_process_ids_for_installation,
+    DesktopInstallation, descendant_executable_pair_exists,
+    desktop_root_process_ids_for_installation,
 };
 #[cfg(target_os = "windows")]
 use codexhost_platform::{process_executable_path, process_exists, terminate_process_by_id};
@@ -116,7 +117,11 @@ pub(super) enum HostChainOutcome {
     TimedOut,
 }
 
-/// Wait for the Shim and Node descendants of the Desktop this Launcher started.
+/// Wait for the Shim -> Host Runtime Node chain of the Desktop this Launcher
+/// started. Both images must form a live parent -> child pair inside the
+/// Desktop tree: Desktop ships its own Node (the Computer Use runtime), so two
+/// independently existing executables are not evidence that the Shim actually
+/// spawned the Host Runtime.
 /// `desktop_alive` reports whether that Desktop is still running; the wait ends
 /// as soon as it exits instead of polling for the full timeout, because a
 /// Desktop that restarted itself (for example after an account or workspace
@@ -127,11 +132,13 @@ pub(super) fn wait_for_host_chain(
     timeout: Duration,
     mut desktop_alive: impl FnMut() -> bool,
 ) -> Result<HostChainOutcome, Box<dyn Error>> {
+    // Process images report resolved paths, so compare against resolved paths
+    // instead of the (possibly symlinked) launch-time configuration.
+    let shim = resolved_image(&options.shim);
+    let node = resolved_image(&options.node);
     let started = Instant::now();
     while started.elapsed() < timeout {
-        if descendant_executable_exists(desktop_pid, &options.shim)?
-            && descendant_executable_exists(desktop_pid, &options.node)?
-        {
+        if descendant_executable_pair_exists(desktop_pid, &shim, &node)? {
             return Ok(HostChainOutcome::Ready);
         }
         if !desktop_alive() {
@@ -140,6 +147,10 @@ pub(super) fn wait_for_host_chain(
         thread::sleep(Duration::from_millis(100));
     }
     Ok(HostChainOutcome::TimedOut)
+}
+
+fn resolved_image(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 pub(super) fn publish_runtime_descriptor(

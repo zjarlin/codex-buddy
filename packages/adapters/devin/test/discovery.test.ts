@@ -47,6 +47,15 @@ function exited(pid: number | undefined) {
     return (error as NodeJS.ErrnoException).code === "ESRCH";
   }
 }
+/**
+ * `close()` stops waiting for `exit` after its own budget, and Windows keeps the
+ * child observable for a moment after `taskkill` reaps it. Poll instead of
+ * asserting immediately, so the check does not race the platform cleanup.
+ */
+async function expectExited(pid: number | undefined) {
+  if (pid === undefined) throw new Error("No synthetic native process was started");
+  await vi.waitFor(() => expect(exited(pid)).toBe(true), { timeout: 15_000, interval: 50 });
+}
 beforeEach(async () => {
   root = await realpath(await mkdtemp(path.join(os.tmpdir(), "devin-discovery-")));
   log = path.join(root, "requests.jsonl");
@@ -71,7 +80,7 @@ describe("Devin sessionless availability", () => {
     });
     const first = await requests();
     expect(first.map(({ method }) => method)).toEqual(["initialize", "session/list"]);
-    expect(exited(first[0]?.pid)).toBe(true);
+    await expectExited(first[0]?.pid);
     await value.inspect({ cwd: root, purpose: "availability" });
     expect(await requests()).toEqual(first);
     await value.inspect({ cwd: root, purpose: "availability", refresh: true });
@@ -157,7 +166,7 @@ describe("Devin import query lifetime", () => {
         });
       const calls = await requests();
       expect(calls.some(({ method }) => method === "session/list")).toBe(true);
-      expect(exited(calls[0]?.pid)).toBe(true);
+      await expectExited(calls[0]?.pid);
     },
   );
 
@@ -175,7 +184,7 @@ describe("Devin import query lifetime", () => {
       expect(value.close()).toBe(closing);
       await closing;
       expect(await pending).toMatchObject({ ok: false, error: { code: "invalidState" } });
-      expect(exited(calls[0]?.pid)).toBe(true);
+      await expectExited(calls[0]?.pid);
       expect(await value.sessionImport.listCandidates()).toMatchObject({
         ok: false,
         error: { code: "invalidState" },
@@ -196,7 +205,7 @@ describe("Devin import query lifetime", () => {
     );
     await value.close();
     expect(await pending).toMatchObject({ status: "unavailable", error: { code: "invalidState" } });
-    expect(exited((await requests())[0]?.pid)).toBe(true);
+    await expectExited((await requests())[0]?.pid);
   });
 });
 

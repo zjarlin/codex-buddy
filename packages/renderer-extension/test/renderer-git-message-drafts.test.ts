@@ -47,3 +47,14 @@ test("coalesces automatic attempts, suppresses retry loops, and permits explicit
   drafts.finish("repo");
   expect(drafts.read("repo", "revision")).toBe("fix: retry");
 });
+
+test("keeps a generated message when the content fingerprint is unknown", () => {
+  // 远端算不出指纹时 messageRevision 为空；此时不能把已生成的消息当成过期草稿清掉。
+  const drafts = new GitMessageDrafts(storage());
+  const key = JSON.stringify(["host", "/repo"]);
+  drafts.complete(key, "revision", "fix: keep me", drafts.start(key, "revision"));
+  drafts.finish(key);
+  expect(drafts.read(key, "")).toBe("fix: keep me");
+  // 明确的指纹不一致仍然算过期，避免把旧内容的消息带进新提交。
+  expect(drafts.read(key, "other revision")).toBe("");
+});

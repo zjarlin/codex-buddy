@@ -38,9 +38,12 @@ export class GitMessageDrafts {
     }
   }
 
+  // 指纹未知（远端没算出内容指纹、工作区有冲突）时不能据此判定草稿过期：
+  // 那会把刚生成的消息当成别的版本内容从输入框清掉。只有明确的指纹不一致才算过期。
   read(key: string, revision: string): string {
     const draft = this.#drafts.get(key);
-    return draft && (draft.manual || draft.revision === revision) ? draft.message : "";
+    if (!draft) return "";
+    return draft.manual || !revision || draft.revision === revision ? draft.message : "";
   }
 
   pending(key: string): boolean {

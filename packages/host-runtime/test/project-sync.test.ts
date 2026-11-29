@@ -140,9 +140,13 @@ describe("ProjectSync", () => {
     const { first, second } = await pairFixture();
     const invite = await first.invite();
     const pairing = second.pair(invite.code);
+    // Attach the rejection expectation before the decline can arrive: the
+    // rejection may land while `pending`/`reject` are still awaiting, and an
+    // unhandled rejection there fails the whole run (seen on windows-latest).
+    const declined = expect(pairing).rejects.toThrow("declined");
     const requestId = await pending(first);
     await first.reject(requestId);
-    await expect(pairing).rejects.toThrow("declined");
+    await declined;
     expect((await first.inspect()).peers).toHaveLength(0);
     expect((await second.inspect()).peers).toHaveLength(0);
   });

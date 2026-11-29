@@ -1131,7 +1131,8 @@ pub fn run_proxy_with_observer(
 
     let started = Instant::now();
     let shutdown_signals = ShutdownSignals::install()?;
-    let desktop_helper = desktop_invocation::is_desktop_helper(&stock_codex_path);
+    let desktop_caller = desktop_invocation::classify_desktop_caller(&stock_codex_path, arguments);
+    let desktop_helper = desktop_caller == desktop_invocation::DesktopCaller::Helper;
     let (mut command, child_mode) = child_command(
         arguments,
         &current_executable,

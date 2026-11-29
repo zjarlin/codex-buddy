@@ -630,19 +630,29 @@ fn macos_browser_sandbox_fallback_rejects_unrelated_commands() {
 #[test]
 fn macos_native_helpers_do_not_become_host_runtime_owners() -> Result<(), Box<dyn std::error::Error>>
 {
-    for (depth, detached, nested_cli) in [
-        (0, false, false),
-        (1, false, false),
-        (2, false, false),
-        (0, true, false),
-        (1, true, false),
-        (2, true, false),
-        (0, false, true),
-        (1, false, true),
-        (2, false, true),
-        (0, true, true),
-        (1, true, true),
-        (2, true, true),
+    // Desktop 26.1120 starts its local app-server through a bundled utility
+    // (Desktop -> utility -> Shim). Only a caller carrying the local
+    // app-server signature, the Desktop originator, and a bundle-internal
+    // parent is the main app-server; every other nested caller stays a native
+    // helper on the stock CLI.
+    for (depth, detached, nested_cli, marked) in [
+        (0_u32, false, false, false),
+        (1, false, false, false),
+        (2, false, false, false),
+        (0, true, false, false),
+        (1, true, false, false),
+        (2, true, false, false),
+        (0, false, true, false),
+        (1, false, true, false),
+        (2, false, true, false),
+        (0, true, true, false),
+        (1, true, true, false),
+        (2, true, true, false),
+        // The main app-server now arrives one hop deeper than before.
+        (1, false, false, true),
+        (2, false, false, true),
+        (1, false, true, true),
+        (2, true, true, true),
     ] {
         let directory = temporary_directory();
         let bundle = macos_fixture_bundle(&directory);
@@ -655,6 +665,23 @@ fn macos_native_helpers_do_not_become_host_runtime_owners() -> Result<(), Box<dy
             fs::rename(&stock_cli, &nested)?;
             stock_cli = nested;
         }
+        // The main app-server is reached through a Desktop-bundled utility, so
+        // every intermediate fixture lives inside the validated bundle.
+        let utility = bundle.join("Contents/Frameworks/Codex (Aperitif)");
+        if marked && depth >= 1 {
+            fs::create_dir_all(utility.parent().unwrap())?;
+            fs::copy(fake_codex_path(), &utility)?;
+        }
+        let helper_executable = if marked && depth >= 1 {
+            utility.clone()
+        } else {
+            fake_codex_path()
+        };
+        let helper_depth = if marked && depth >= 1 {
+            depth - 1
+        } else {
+            depth
+        };
         let mut command = Command::new(if detached {
             fake_codex_path()
         } else {
@@ -663,11 +690,23 @@ fn macos_native_helpers_do_not_become_host_runtime_owners() -> Result<(), Box<dy
         if detached {
             command.env("FAKE_CODEX_DETACHED_DESKTOP", &desktop);
         }
-        let mut child = command
-            .args(["app-server", "--listen", "stdio://"])
+        let arguments: &[&str] = if marked {
+            &[
+                "-c",
+                "features.code_mode_host=true",
+                "app-server",
+                "--analytics-default-enabled",
+                "-c",
+                "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled=true",
+            ]
+        } else {
+            &["app-server", "--listen", "stdio://"]
+        };
+        command
+            .args(arguments)
             .env("FAKE_CODEX_HELPER_SHIM", shim_path())
-            .env("FAKE_CODEX_HELPER_DEPTH", depth.to_string())
-            .env("FAKE_CODEX_HELPER_EXECUTABLE", fake_codex_path())
+            .env("FAKE_CODEX_HELPER_DEPTH", helper_depth.to_string())
+            .env("FAKE_CODEX_HELPER_EXECUTABLE", &helper_executable)
             .env("FAKE_CODEX_PRINT_INVOCATION", "1")
             .env("FAKE_CODEX_ROUTE_RESPONSE", "1")
             .env("CODEXHOST_LAUNCHER_PID", process::id().to_string())
@@ -685,9 +724,13 @@ fn macos_native_helpers_do_not_become_host_runtime_owners() -> Result<(), Box<dy
             .env(HOST_RUNTIME_PATH_ENV, fake_codex_path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        if marked {
+            command.env("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Codex Desktop");
+        } else {
+            command.env_remove("CODEX_INTERNAL_ORIGINATOR_OVERRIDE");
+        }
+        let mut child = command.spawn().unwrap();
         // Keep the fixture alive until the shim has published its process
         // identity, as a real app-server does while exchanging requests.
         let mut stdin = child.stdin.take().unwrap();
@@ -703,15 +746,24 @@ fn macos_native_helpers_do_not_become_host_runtime_owners() -> Result<(), Box<dy
         drop(stdin);
         let output = child.wait_with_output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "depth={depth}: {stderr}");
+        assert!(
+            output.status.success(),
+            "depth={depth}, detached={detached}, marked={marked}: {stderr}"
+        );
+        // A direct Desktop caller and the signature-carrying bundled utility
+        // own the Host Runtime; every other nested caller is a helper.
+        let main_app_server = depth == 0 || marked;
         assert_eq!(
             stderr.contains("args=app-server|--listen|stdio://"),
-            depth > 0,
-            "only auxiliary helpers may use stock CLI: depth={depth}, nested={nested_cli}, {stderr}"
+            !main_app_server,
+            "only auxiliary helpers may use stock CLI: depth={depth}, nested={nested_cli}, marked={marked}, {stderr}"
         );
-        if depth > 0 {
-            assert!(!directory.join("local-host-runtime-owner.lock").exists());
-        }
+        let owner_lock = directory.join("local-host-runtime-owner.lock");
+        assert_eq!(
+            owner_lock.exists(),
+            main_app_server,
+            "Host Runtime ownership must follow the caller classification: depth={depth}, nested={nested_cli}, marked={marked}, detached={detached}, {stderr}"
+        );
         fs::remove_dir_all(directory).unwrap();
     }
     Ok(())

@@ -19,20 +19,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 type RendererMethod = (...args: unknown[]) => unknown;
-interface SteeringManager {
+
+/**
+ * 远端 SSH 项目的 manager 由主进程 RPC 暴露（`kind: "main-process-rpc"`，只有 `sendRequest`），
+ * 没有 Desktop 本地的 steer / startTurn / getTurnCoordinator 绑定。draining 自愈只需要发送通道，
+ * 所以请求能力与 steer 改写能力分两层判定，缺后者时只装发送通道。
+ */
+interface RequestManager {
   sendRequest: RendererMethod;
-  steerTurn: RendererMethod;
-  startTurn: RendererMethod;
-  getTurnCoordinator: RendererMethod;
   getStreamRole?: RendererMethod;
   getConversation?: RendererMethod;
 }
 
-function isManager(value: unknown): value is SteeringManager {
+interface SteeringManager extends RequestManager {
+  steerTurn: RendererMethod;
+  startTurn: RendererMethod;
+  getTurnCoordinator: RendererMethod;
+}
+
+function isRequestManager(value: unknown): value is RequestManager {
+  return isRecord(value) && typeof value.sendRequest === "function";
+}
+
+function isSteeringManager(value: unknown): value is SteeringManager {
   return (
-    isRecord(value) &&
-    ["sendRequest", "steerTurn", "startTurn", "getTurnCoordinator"].every(
-      (key) => typeof value[key] === "function",
+    isRequestManager(value) &&
+    ["steerTurn", "startTurn", "getTurnCoordinator"].every(
+      (key) => typeof (value as unknown as Record<string, unknown>)[key] === "function",
     )
   );
 }
@@ -61,12 +74,15 @@ function submissionHost(manager: SteeringManager): {
 type SteeringMethodName = "sendRequest" | "steerTurn";
 
 function installSteeringMethods(
-  manager: SteeringManager,
-  replacements: Record<SteeringMethodName, RendererMethod>,
+  manager: RequestManager,
+  replacements: Partial<Record<SteeringMethodName, RendererMethod>>,
 ): (name: SteeringMethodName) => void {
   const originalPrototype: object | null = Object.getPrototypeOf(manager);
   const overrides: object = Object.create(originalPrototype);
-  const names = ["sendRequest", "steerTurn"] as const;
+  // 远端 manager 没有 steerTurn，不能把它列进改写名单（否则会被替换成 undefined）。
+  const names = (["sendRequest", "steerTurn"] as const).filter(
+    (name) => typeof replacements[name] === "function",
+  );
   const descriptors = new Map(
     names.map((name) => [name, Object.getOwnPropertyDescriptor(manager, name)]),
   );
@@ -168,9 +184,16 @@ export function installRendererExternalSteering(
   prepareTurnInput?: (params: unknown) => unknown,
   recovery?: DrainedTurnRecovery | null,
 ): (() => void) | null {
-  if (!isManager(target)) return null;
+  if (!isRequestManager(target)) return null;
   const manager = target;
-  const originalSteer = manager.steerTurn;
+  const steering = isSteeringManager(target) ? target : null;
+  // 两类形状：Desktop 本地 manager（完整 steer 绑定）与本机 RPC 暴露的远端 manager
+  // （`kind: "main-process-rpc"`，只有 sendRequest）。后者只装 draining 自重放，别的 target 一律不碰。
+  if (!steering) {
+    const kind = isRecord(manager) ? manager.kind : undefined;
+    if (kind !== "main-process-rpc" || !recovery) return null;
+  }
+  const originalSteer = steering ? steering.steerTurn : null;
   const originalSend = manager.sendRequest;
   const routes = new Map<string, { threadId: string; expectedTurnId: string }>();
   // Threads whose Desktop steer presentation is in flight; their outgoing steer names that choice.
@@ -313,7 +336,10 @@ export function installRendererExternalSteering(
     return owner === "codex" ? "official" : "newTurn";
   };
 
+  // 只有具备 Desktop 本地 steer 绑定的 manager 才会走到这里（远端 manager 不注册该方法）。
   const steer: RendererMethod = async function (...args) {
+    if (!steering || !originalSteer)
+      throw new Error("External steering is unavailable for this Host");
     const [
       threadId,
       input,
@@ -343,7 +369,7 @@ export function installRendererExternalSteering(
     let host: ReturnType<typeof submissionHost> | null = null;
     let expectedTurnId: unknown;
     try {
-      host = submissionHost(manager);
+      host = submissionHost(steering);
       expectedTurnId = host.getActiveTurnId(threadId);
     } catch {
       // Official steering must not depend on our additional presentation binding.
@@ -421,9 +447,9 @@ export function installRendererExternalSteering(
     const promise = Promise.resolve()
       .then(async () => {
         if (disposed) throw new Error("External steering binding was disposed");
-        const resumeQueue = await preserveQueuedFollowUps(manager, threadId);
+        const resumeQueue = await preserveQueuedFollowUps(steering, threadId);
         if (disposed) throw new Error("External steering binding was disposed");
-        const response = await manager.startTurn(
+        const response = await steering.startTurn(
           threadId,
           {
             request: {
@@ -470,10 +496,13 @@ export function installRendererExternalSteering(
     return promise;
   };
 
-  const restoreMethod = installSteeringMethods(manager, { sendRequest: send, steerTurn: steer });
+  const restoreMethod = installSteeringMethods(
+    manager,
+    steering ? { sendRequest: send, steerTurn: steer } : { sendRequest: send },
+  );
   return () => {
     disposed = true;
-    restoreMethod("steerTurn");
+    if (steering) restoreMethod("steerTurn");
     // In-flight starts must fail closed, not accidentally become ordinary start RPCs.
     if (pending.size === 0) {
       restoreMethod("sendRequest");

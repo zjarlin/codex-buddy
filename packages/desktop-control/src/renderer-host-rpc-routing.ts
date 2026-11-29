@@ -165,7 +165,8 @@ export function installRendererHostRpcRouting(
   const createRoute = (hostId: string, rpc: RendererHostRpc): RendererHostRoute => {
     let retired = false;
     const isCurrent = (): boolean => !retired && !disposed && routes.get(hostId)?.rpc === rpc;
-    const manager: RendererHostRpcManager = Object.freeze({
+    // 不冻结：单方法 manager 也需要能挂上最后一道 draining 自愈（见 renderer-external-steering）。
+    const manager: RendererHostRpcManager = {
       kind: "main-process-rpc" as const,
       getHostId: () => hostId,
       sendRequest(method: string, params: unknown, options?: unknown): Promise<unknown> {
@@ -199,7 +200,7 @@ export function installRendererHostRpcRouting(
         target.addEventListener?.("message", onMessage);
         return () => target.removeEventListener?.("message", onMessage);
       },
-    });
+    };
     const clearDrafts = (): void => {
       for (const [draftId, draft] of externalDrafts) {
         if (draft.owner === policy) externalDrafts.delete(draftId);

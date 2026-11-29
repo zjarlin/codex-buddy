@@ -29,7 +29,7 @@ const INITIALIZE_PARAMS = {
  */
 type TurnBehaviour = "draining" | "silent-exit" | "ok";
 
-function nativeConnection(behaviour: TurnBehaviour) {
+function nativeConnection(behaviour: TurnBehaviour, drainMethods: readonly string[] = []) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
@@ -53,6 +53,13 @@ function nativeConnection(behaviour: TurnBehaviour) {
       input = input.slice(newline + 1);
       received.push(request);
       if (request.id === undefined || typeof request.method !== "string") continue;
+      if (drainMethods.includes(request.method)) {
+        stdout.write(
+          `${JSON.stringify({ id: request.id, error: { code: -32603, message: DRAINING } })}\n`,
+        );
+        setImmediate(() => finish({ code: 0, signal: "SIGTERM" }));
+        continue;
+      }
       if (request.method === "turn/start") {
         if (behaviour === "draining") {
           stdout.write(
@@ -94,7 +101,7 @@ function nativeConnection(behaviour: TurnBehaviour) {
 }
 
 /** Synthetic native process pool: generation 0 misbehaves, later ones work. */
-function nativeGenerations(behaviour: TurnBehaviour) {
+function nativeGenerations(behaviour: TurnBehaviour, drainMethods: readonly string[] = []) {
   const events: string[] = [];
   const generations: {
     exit: PromiseWithResolvers<OfficialAppServerExit>;
@@ -121,7 +128,10 @@ function nativeGenerations(behaviour: TurnBehaviour) {
         events.push(`start:${String(index)}`);
       },
       async connect() {
-        const connection = nativeConnection(index === 0 ? behaviour : "ok");
+        const connection = nativeConnection(
+          index === 0 ? behaviour : "ok",
+          index === 0 ? drainMethods : [],
+        );
         connections.push(connection);
         return connection.value;
       },
@@ -131,8 +141,8 @@ function nativeGenerations(behaviour: TurnBehaviour) {
   return { events, createBackend, generations };
 }
 
-function scopeWithOwnRecovery(behaviour: TurnBehaviour) {
-  const native = nativeGenerations(behaviour);
+function scopeWithOwnRecovery(behaviour: TurnBehaviour, drainMethods: readonly string[] = []) {
+  const native = nativeGenerations(behaviour, drainMethods);
   const scope = new OfficialRuntimeScope({
     permanentHome: "/synthetic/home",
     createBackend: native.createBackend,
@@ -268,6 +278,45 @@ describe("a draining native generation during a Desktop turn", () => {
       expect(f.events).toEqual(["start:0"]);
     } finally {
       await cleanup();
+    }
+  });
+});
+
+describe("a draining native generation during a Host-owned request", () => {
+  it("retries a background request that the native generation refused with an error", async () => {
+    // 原生对内部请求的 draining 是 `{ error }` 正常答复，不是 reject：换代必须
+    // 同样生效，否则手机/控制台/委派仍收到可自愈的失败。线程自动标题就走在
+    // `#requestOfficial` 上，用它当观测点。
+    const f = scopeWithOwnRecovery("ok", ["thread/name/set"]);
+    const fixture = createFixture({ officialRuntimeScope: f.scope });
+    try {
+      await desktopInitialize(fixture);
+      writeRequest(fixture.desktopInput, {
+        id: 9,
+        method: "turn/start",
+        params: { threadId: "official-thread", input: [{ type: "text", text: "标题触发" }] },
+      });
+      await fixture.collector.waitFor((message) => requestId(message, 9));
+
+      // The rename hit the draining generation, so the Host replaced it and retried.
+      await expect(
+        fixture.collector.waitFor(
+          (message) =>
+            message.method === "thread/name/updated" &&
+            (message.params as JsonObject | undefined)?.threadName === "标题触发",
+        ),
+      ).resolves.toBeDefined();
+      expect(f.events).toEqual(["start:0", "stop:0", "start:1"]);
+      expect(
+        f.generations[1]?.connections[0]?.received.some(
+          (request) => request.method === "thread/name/set",
+        ),
+      ).toBe(true);
+    } finally {
+      fixture.host.close();
+      await fixture.running;
+      await f.scope.close();
+      rmSync(fixture.mappingStoreDirectory, { recursive: true, force: true });
     }
   });
 });

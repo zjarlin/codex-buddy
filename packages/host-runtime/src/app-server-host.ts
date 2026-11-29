@@ -4014,16 +4014,24 @@ export class AppServerHost {
         capabilities: { experimentalApi: true },
       });
     }
-    const request = (): Promise<JsonObject> => this.#officialRuntime.request(method, params);
-    try {
-      return await request();
-    } catch (error) {
-      // 后台请求同样会因为原生代际退出而失败；换一代重放一次，别把可自愈的
-      // 失败当作业务错误抛给调用方（手机/控制台/委派都在走这条路）。
+    // 原生有两副面孔：代际退休会直接 reject，draining 则以 `{ error }` 正常答复。
+    // 两条路都要能换代重放，否则手机/控制台/委派仍会看到可自愈的失败。
+    const attempt = (): Promise<JsonObject> => this.#officialRuntime.request(method, params);
+    const first = await attempt().catch((error: unknown): null => {
       if (!isRecoverableOfficialFailure(error)) throw error;
-      if (!(await this.#recoverOfficialGeneration(request))) throw error;
-      return request();
-    }
+      return null;
+    });
+    if (first !== null && !isRecoverableOfficialFailure(first.error)) return first;
+    if (!(await this.#recoverOfficialGeneration(async () => undefined)))
+      return first ?? (await attempt());
+    return attempt().catch((error: unknown) => {
+      // 换代后仍失败：把第一次的原始答复交出去，比抛出换代异常更贴近真实原因。
+      if (first !== null) {
+        this.#diagnose(error);
+        return first;
+      }
+      throw error;
+    });
   }
 
   async #listAutoArchiveOfficial(

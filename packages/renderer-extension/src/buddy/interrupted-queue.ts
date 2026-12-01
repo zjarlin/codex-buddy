@@ -1,9 +1,11 @@
-import type { BuddyInterrupted } from "@codexhost/shared-contracts";
+import { isUserFacingNativeThread, type BuddyInterrupted } from "@codexhost/shared-contracts";
 import type { RendererModelClient, RendererThreadTurnState } from "../renderer-model-client.js";
 import { assertNativeCodexThread, isMissingNativeThreadError } from "../renderer-native-thread.js";
 
 export const INTERRUPTED_QUEUE_STORAGE_KEY = "codexhost.interrupted-queue.v1";
 export const AUTO_RESUME_MAX_ATTEMPTS = 3;
+/** 一次补录最多按归属复核多少条无标题遗留条目。 */
+const ORIGIN_CHECK_LIMIT = 64;
 /** 后台发现全量中断的最短间隔；手动补录不受此限制。 */
 export const INTERRUPTED_DISCOVERY_INTERVAL_MS = 120_000;
 const DISCOVERY_RETRY_MS = 30_000;
@@ -15,12 +17,15 @@ export const INTERRUPTED_RECONCILE_INTERVAL_MS = 30_000;
 /** 侧栏后台核对间隔：没有打开会话时也要发现停下且可继续的会话。 */
 export const INTERRUPTED_BACKGROUND_RECONCILE_INTERVAL_MS = 180_000;
 
-/** 会话在 Host 上已不存在（被删除或 rollout 丢失），既不能恢复也不能归档。 */
+/**
+ * 条目已无法恢复或归档：会话在 Host 上已不存在，或它其实不是用户会话
+ * （旧版本误入队列的子代理 / Guardian 复核 Thread）。两种情况都就地移出队列。
+ */
 export class InterruptedEntryGoneError extends Error {
   readonly threadId: string;
 
-  constructor(threadId: string) {
-    super("会话已不存在，已移出中断队列。");
+  constructor(threadId: string, message = "会话已不存在，已移出中断队列。") {
+    super(message);
     this.name = "InterruptedEntryGoneError";
     this.threadId = threadId;
   }
@@ -119,6 +124,11 @@ export function createInterruptedQueue(options: {
   const listeners = new Set<() => void>();
   const bindings = new Map<string, { manager: NotificationManager; stop(): void }>();
   const excluded = new Set<string>();
+  /**
+   * 已按 Thread 归属核对过、确认是用户会话的无标题条目，记录核对时使用的客户端。
+   * 记录客户端而不是布尔值：换连接后必须重新核对，否则新 Host 上的同 ID 会话会被永久跳过。
+   */
+  const originChecked = new Map<string, RendererModelClient>();
   const pending = new Set<string>();
   const errors = new Map<string, string>();
   const subscriptionErrors = new Map<string, string>();
@@ -209,17 +219,19 @@ export function createInterruptedQueue(options: {
   };
   const remove = (entry: InterruptedQueueEntry | QueueRecord, status: SettledStatus) => {
     if (same(entry)) put({ ...entry, status });
+    originChecked.delete(keyFor(entry.hostId, entry.threadId));
   };
   // 会话已被删除或 rollout 丢失时无法再恢复或归档；保留墓碑，避免迟到通知重新入队。
   // 用户主动操作时由面板展示清理结果，后台核对时在这里留下原因。
   function vanished(
     entry: InterruptedQueueEntry | QueueRecord,
     report = false,
+    reason = "会话已不存在，已移出中断队列。",
   ): InterruptedEntryGoneError {
     remove(entry, "vanished");
-    if (report) errors.set(entry.hostId, `会话已不存在，已移出中断队列：${entry.title}`);
+    if (report) errors.set(entry.hostId, `${reason.replace(/。$/u, "")}：${entry.title}`);
     emit();
-    return new InterruptedEntryGoneError(entry.title || entry.threadId);
+    return new InterruptedEntryGoneError(entry.title || entry.threadId, reason);
   }
   // 恢复与归档都不能无限等待：连接卡住时让用户看到失败并可重试。
   async function bounded<T>(operation: Promise<T>, timeoutMs: number, timeout: string): Promise<T> {
@@ -343,8 +355,7 @@ export function createInterruptedQueue(options: {
         return;
       }
       if (
-        thread.ephemeral === true ||
-        thread.threadSource === "thread_title" ||
+        !isUserFacingNativeThread(thread) ||
         thread.modelProvider === "codexhost" ||
         thread.cliVersion === "codexhost"
       ) {
@@ -402,8 +413,7 @@ export function createInterruptedQueue(options: {
         return;
       const thread = record(value.thread);
       if (
-        thread.ephemeral === true ||
-        thread.threadSource === "thread_title" ||
+        !isUserFacingNativeThread(thread) ||
         thread.modelProvider === "codexhost" ||
         thread.cliVersion === "codexhost"
       ) {
@@ -472,8 +482,7 @@ export function createInterruptedQueue(options: {
     const previous = entries.get(key);
     if (event.method === "thread/started") {
       if (
-        thread.ephemeral === true ||
-        thread.threadSource === "thread_title" ||
+        !isUserFacingNativeThread(thread) ||
         thread.modelProvider === "codexhost" ||
         thread.cliVersion === "codexhost"
       ) {
@@ -550,6 +559,57 @@ export function createInterruptedQueue(options: {
     }
   }
 
+  /**
+   * 旧版本把子代理 / Guardian 复核 Thread 当成用户会话入了队，标题退化成 Thread ID。
+   * 这些会话可能已经被归档，`thread/list`（未归档）不再返回，Host 也就报不出
+   * `derivedThreadIds`；因此对“标题就是会话 ID”的遗留条目按需复核一次真实归属。
+   * 只读取元数据，结果按会话缓存，持续存在的用户会话不会被反复读取。
+   */
+  async function dropUntitledDerived(hostId: string, client: RendererModelClient): Promise<void> {
+    if (!client.requestThreadProjection) return;
+    const candidates = [...entries.values()].filter((entry) => {
+      const key = keyFor(hostId, entry.threadId);
+      return (
+        entry.hostId === hostId &&
+        interrupted(entry.status) &&
+        !excluded.has(key) &&
+        originChecked.get(key) !== client &&
+        (entry.title.trim() === "" || entry.title === entry.threadId)
+      );
+    });
+    if (candidates.length === 0) return;
+    // 一次补录最多复核这么多条：存量幽灵条目是有限的历史问题，不追赶新条目。
+    const queue = candidates.slice(0, ORIGIN_CHECK_LIMIT);
+    for (const entry of queue) originChecked.set(keyFor(hostId, entry.threadId), client);
+    const worker = async () => {
+      for (;;) {
+        const entry = queue.shift();
+        if (!entry) return;
+        try {
+          const value = record(
+            await readMetadata(
+              client.requestThreadProjection?.("thread/read", {
+                threadId: entry.threadId,
+                includeTurns: false,
+              }) ?? Promise.resolve({}),
+            ),
+          );
+          if (disposed || options.getClient(hostId) !== client) return;
+          if (isUserFacingNativeThread(value.thread)) continue;
+          readStorage();
+          const current = entries.get(keyFor(hostId, entry.threadId));
+          if (!current || !interrupted(current.status) || current.turnId !== entry.turnId) continue;
+          excluded.add(keyFor(hostId, entry.threadId));
+          put({ ...current, status: "completed" });
+        } catch {
+          // 读取失败只代表这次核对没结论；下一轮补录再试。
+          originChecked.delete(keyFor(hostId, entry.threadId));
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+  }
+
   // 全量发现只用来补“事件和界面都看不到”的会话：跳过运行中、外部 Harness、
   // 已处理回合和本轮扫描期间被其他窗口改过的记录，不覆盖更新的事件状态。
   async function importInterrupted(hostId: string, client: RendererModelClient): Promise<number> {
@@ -567,6 +627,16 @@ export function createInterruptedQueue(options: {
         remove(queued, "completed");
     }
     const running = new Set(result.runningThreadIds);
+    // Host 扫到系统派生 Thread（子代理、Guardian 复核）时会把身份报回来。
+    // 这些会话在旧版本里可能已经进了队列，只剩一串 Thread ID 可看；确认身份后
+    // 直接移出，而不是等用户在界面上一条条点“归档”。
+    for (const threadId of result.derivedThreadIds ?? []) {
+      const key = keyFor(hostId, threadId);
+      const stale = entries.get(key);
+      if (!stale || !interrupted(stale.status)) continue;
+      excluded.add(key);
+      put({ ...stale, status: "completed" });
+    }
     for (const entry of result.threads) {
       const key = keyFor(hostId, entry.threadId);
       if (
@@ -586,6 +656,8 @@ export function createInterruptedQueue(options: {
         continue;
       put({ ...entry, hostId });
     }
+    await dropUntitledDerived(hostId, client);
+    if (disposed || options.getClient(hostId) !== client) return 0;
     return result.unreadable;
   }
 
@@ -636,6 +708,12 @@ export function createInterruptedQueue(options: {
         );
         ensureCurrent();
         assertNativeCodexThread(value.thread, entry.threadId);
+        // 旧版本可能把子代理 / Guardian 复核 Thread 入了队；恢复或归档它们会把消息
+        // 送进别人的子会话。确认归属不是用户会话后直接移出，不再提交任何请求。
+        if (!isUserFacingNativeThread(value.thread)) {
+          excluded.add(key);
+          throw vanished(entry, true, "该会话是系统派生的子会话，已移出中断队列。");
+        }
         state = await readMetadata(client.readThreadTurnState(entry.threadId));
       } catch (failure) {
         if (isMissingNativeThreadError(failure)) throw vanished(entry);
@@ -673,11 +751,16 @@ export function createInterruptedQueue(options: {
       const submit = (operation: Promise<void>) =>
         bounded(operation, 60_000, "提交结果未知，请先查看该会话状态后再重试。");
       if (action === "archive") {
-        await submit(
-          Promise.resolve(
-            client.requestThreadProjection("thread/archive", { threadId: entry.threadId }),
-          ).then(() => undefined),
-        );
+        try {
+          await submit(
+            Promise.resolve(
+              client.requestThreadProjection("thread/archive", { threadId: entry.threadId }),
+            ).then(() => undefined),
+          );
+        } catch (failure) {
+          if (isMissingNativeThreadError(failure)) throw vanished(entry, true);
+          throw failure;
+        }
       } else {
         await submit(
           model
@@ -759,6 +842,7 @@ export function createInterruptedQueue(options: {
     dispose() {
       disposed = true;
       discovering.clear();
+      originChecked.clear();
       for (const binding of bindings.values()) binding.stop();
       bindings.clear();
       listeners.clear();

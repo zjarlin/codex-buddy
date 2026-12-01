@@ -79,6 +79,7 @@ import {
   buddyInterruptedParamsSchema,
   threadArchiveCompletedParamsSchema,
   threadArchiveCompletedResultSchema,
+  nativeSubagentParentOf,
   type BuddyHealth,
 } from "@codexhost/shared-contracts";
 import { BuddyPrivateChat, privacySafeRequest } from "./buddy/private-chat.js";
@@ -685,21 +686,6 @@ type ExternalThreadStatus = { type: "active"; activeFlags: [] } | { type: "idle"
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/**
- * Native Subagent Threads carry their parent either flattened (`parentThreadId`) or as
- * `source.subAgent.thread_spawn.parent_thread_id`. Both shapes appear on official Thread
- * rows, notifications and read results, so accept either.
- */
-function nativeSubagentParentOf(thread: Record<string, unknown>): string | null {
-  const flat = thread.parentThreadId;
-  if (typeof flat === "string" && flat !== "") return flat;
-  const source = isRecord(thread.source) ? thread.source : null;
-  const subAgent = source && isRecord(source.subAgent) ? source.subAgent : null;
-  const spawn = subAgent && isRecord(subAgent.thread_spawn) ? subAgent.thread_spawn : null;
-  const nested = spawn?.parent_thread_id;
-  return typeof nested === "string" && nested !== "" ? nested : null;
 }
 
 function officialThreadBusy(thread: Record<string, unknown> | null): boolean {

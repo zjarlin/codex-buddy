@@ -1,4 +1,5 @@
 import {
+  isUserFacingNativeThread,
   nativeContinuationPrompt,
   type BuddyInterrupted,
   type ThreadArchiveCompletedResult,
@@ -260,8 +261,11 @@ export class InterruptedConversations {
     return { thread, turn: object(turns[0]) };
   }
 
-  async #listThreads(options: { cwd?: string } = {}): Promise<ThreadMetadata[]> {
+  async #listThreads(
+    options: { cwd?: string } = {},
+  ): Promise<{ threads: ThreadMetadata[]; derived: string[] }> {
     const threads: ThreadMetadata[] = [];
+    const derived: string[] = [];
     let cursor: string | null = null;
     for (let pageIndex = 0; pageIndex < MAX_THREAD_LIST_PAGES; pageIndex += 1) {
       const page = result(
@@ -278,6 +282,13 @@ export class InterruptedConversations {
       for (const entry of data) {
         const metadata = object(entry);
         if (typeof metadata.id !== "string") continue;
+        // 子代理、Guardian 复核和标题生成 Thread 与用户会话同在一个列表里，
+        // 但它们没有可恢复的用户回合；在这里跳过可以省掉对每个附属会话的读取，
+        // 并把身份回传给客户端，用来清理旧版本误入队列的条目。
+        if (!isUserFacingNativeThread(metadata)) {
+          derived.push(metadata.id);
+          continue;
+        }
         const updatedAt =
           typeof metadata.updatedAt === "number" && Number.isFinite(metadata.updatedAt)
             ? metadata.updatedAt
@@ -294,7 +305,7 @@ export class InterruptedConversations {
         }
       }
       if (data.length === 0 || page.nextCursor === null || page.nextCursor === undefined) {
-        return threads;
+        return { threads, derived };
       }
       if (typeof page.nextCursor !== "string") {
         throw new Error("thread/list returned an invalid next cursor");
@@ -355,7 +366,7 @@ export class InterruptedConversations {
     const target = await this.#read(threadId);
     const cwd = typeof target.thread.cwd === "string" ? target.thread.cwd : null;
     if (!cwd) throw new Error("无法确认该项目路径，未归档任何会话。");
-    const candidates = (await this.#listThreads({ cwd })).filter(
+    const candidates = (await this.#listThreads({ cwd })).threads.filter(
       (metadata) => metadata.id !== threadId && !this.busy(metadata.id),
     );
     let archived = 0;
@@ -393,9 +404,12 @@ export class InterruptedConversations {
   async list(options: { threadId?: string } = {}): Promise<BuddyInterrupted> {
     // 打开单个会话时只扫描这一条，供界面核对漏检回合；未指定时按官方分页扫描全部历史。
     const single = options.threadId !== undefined;
+    const listed = single ? null : await this.#listThreads();
     const candidates: ThreadMetadata[] = single
       ? [{ id: options.threadId as string, title: "", updatedAt: null }]
-      : await this.#listThreads();
+      : (listed?.threads ?? []);
+    // 单会话核对时只有这一条，列表阶段没有可上报的派生身份。
+    const derived = listed?.derived ?? [];
     const cutoff = Math.floor(Date.now() / 1000) - RECENT_ACTIVITY_SECONDS;
     let classifications = 0;
     let failures = 0;
@@ -405,6 +419,11 @@ export class InterruptedConversations {
       }
       try {
         const { thread, turn } = await this.#read(metadata.id);
+        // `thread/list` 行不一定带 `threadSource` / `source`，权威归属以完整读取为准：
+        // 子代理与 Guardian 复核 Thread 的用户界面不存在，失败也不该进入恢复队列。
+        if (!isUserFacingNativeThread(thread)) {
+          return { kind: "derived" as const, threadId: metadata.id };
+        }
         if (this.busy(metadata.id) || object(thread.status).type === "active") {
           return { kind: "running" as const, threadId: metadata.id };
         }
@@ -466,6 +485,12 @@ export class InterruptedConversations {
         return { kind: "unreadable" as const };
       }
     });
+    const derivedIds = [
+      ...new Set([
+        ...derived,
+        ...entries.flatMap((entry) => (entry.kind === "derived" ? [entry.threadId] : [])),
+      ]),
+    ];
     return {
       threads: entries.flatMap((entry) => (entry.kind === "interrupted" ? [entry.thread] : [])),
       runningThreadIds: entries.flatMap((entry) =>
@@ -474,6 +499,9 @@ export class InterruptedConversations {
       stoppedTurns: entries.flatMap((entry) =>
         entry.kind === "stopped" ? [{ threadId: entry.threadId, turnId: entry.turnId }] : [],
       ),
+      // 只在确实扫到系统派生 Thread 时返回该字段：客户端把它当成“这些不是用户会话”
+      // 的确认信号，旧 Host 省略时按空处理，不会误删已有条目。
+      ...(derivedIds.length > 0 ? { derivedThreadIds: derivedIds } : {}),
       unreadable: entries.filter((entry) => entry.kind === "unreadable").length,
     };
   }

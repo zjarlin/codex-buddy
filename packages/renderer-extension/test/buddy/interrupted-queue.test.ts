@@ -7,6 +7,7 @@ import type {
 import {
   createInterruptedQueue,
   INTERRUPTED_QUEUE_STORAGE_KEY,
+  InterruptedEntryGoneError,
 } from "../../src/buddy/interrupted-queue.js";
 
 function memoryStorage() {
@@ -240,6 +241,113 @@ describe("interrupted event queue", () => {
     expect(f.first().turnId).toBe("third-turn");
   });
 
+  it("drops entries the Host reports as system-derived Threads", async () => {
+    const f = fixture();
+    // 旧版本会把子代理 / Guardian 复核 Thread 当成用户会话入队；它们只剩一串 ID。
+    f.emit("turn/completed", "subagent-child");
+    f.emit("turn/completed", "user-thread");
+    await settle();
+    expect(f.queue.list("local")).toHaveLength(2);
+    f.client.buddyInterrupted.mockResolvedValueOnce({
+      threads: [
+        {
+          threadId: "user-thread",
+          turnId: "user-thread-turn",
+          title: "User thread",
+          owner: "codex",
+          status: "failed",
+        },
+      ],
+      runningThreadIds: [],
+      stoppedTurns: [],
+      derivedThreadIds: ["subagent-child"],
+      unreadable: 0,
+    });
+    await f.queue.importHistory("local");
+    expect(f.queue.list("local").map((entry) => entry.threadId)).toEqual(["user-thread"]);
+    // 墓碑持久化：迟到的终态通知和重启都不会把它重新入队。
+    f.emit("turn/completed", "subagent-child");
+    expect(f.queue.list("local").map((entry) => entry.threadId)).toEqual(["user-thread"]);
+    expect(
+      fixture(f.storage)
+        .queue.list("local")
+        .map((e) => e.threadId),
+    ).toEqual(["user-thread"]);
+  });
+
+  it.each(["resume", "archive"] as const)(
+    "refuses to %s a Thread that turns out to be a Subagent child",
+    async (action) => {
+      const f = fixture();
+      f.emit("turn/completed");
+      await settle();
+      const entry = f.first();
+      // 旧版本已经把它入了队；确认归属时才发现它是子代理 Thread。
+      f.projection.mockResolvedValueOnce({
+        thread: { ...metadata("one").thread, threadSource: "subagent", parentThreadId: "parent" },
+      });
+      const failure = f.queue[action](entry);
+      await expect(failure).rejects.toThrow("系统派生的子会话");
+      // 与“会话已不存在”同一处理路径：界面上按清理计数，不留逐条失败信息。
+      await expect(failure).rejects.toBeInstanceOf(InterruptedEntryGoneError);
+      expect(f.queue.list("local")).toEqual([]);
+      expect(f.client.buddyContinue).not.toHaveBeenCalled();
+      expect(f.projection.mock.calls.some(([method]) => method === "thread/archive")).toBe(false);
+      // 留下墓碑，迟到通知不会把它重新入队。
+      f.emit("turn/completed");
+      expect(f.queue.list("local")).toEqual([]);
+    },
+  );
+
+  it("clears legacy untitled entries by re-checking Thread origin once", async () => {
+    // 旧版本把这些会话当用户会话入过队，标题只能退化成 Thread ID。
+    const derivedId = "01a1f000-0000-7000-8000-000000000000";
+    const legacy = (threadId: string) => ({
+      hostId: "local",
+      threadId,
+      turnId: `${threadId}-turn`,
+      title: threadId,
+      status: "failed",
+      updatedAt: 1,
+    });
+    const storage = memoryStorage();
+    storage.setItem(
+      INTERRUPTED_QUEUE_STORAGE_KEY,
+      JSON.stringify([legacy(derivedId), legacy("untitled-user")]),
+    );
+    const f = fixture(storage);
+    f.projection.mockImplementation(async (_method, params) => {
+      const threadId = (params as { threadId: string }).threadId;
+      const base = { ...metadata(threadId).thread, name: "", preview: "" };
+      return threadId === derivedId
+        ? { thread: { ...base, threadSource: "subagent", parentThreadId: "parent" } }
+        : { thread: base };
+    });
+    f.client.buddyInterrupted.mockResolvedValue({
+      threads: [],
+      runningThreadIds: [],
+      stoppedTurns: [],
+      unreadable: 0,
+    });
+    expect(f.queue.list("local")).toHaveLength(2);
+
+    await f.queue.importHistory("local");
+
+    expect(f.queue.list("local").map((entry) => entry.threadId)).toEqual(["untitled-user"]);
+    // 用户会话的核对结论按连接缓存，后续补录不再重复读取它。
+    const reads = () =>
+      f.projection.mock.calls.filter(([method]) => method === "thread/read").length;
+    const before = reads();
+    await f.queue.importHistory("local");
+    expect(reads()).toBe(before);
+    // 墓碑持久化，重启后不会复活。
+    expect(
+      fixture(storage)
+        .queue.list("local")
+        .map((e) => e.threadId),
+    ).toEqual(["untitled-user"]);
+  });
+
   it("ignores ephemeral and external threads and successful completions", async () => {
     const f = fixture();
     f.managers.get("local")?.emit("thread/started", { thread: { id: "one", ephemeral: true } });
@@ -325,6 +433,22 @@ describe("interrupted event queue", () => {
     await expect(f.queue.archive(f.first())).rejects.toThrow("offline");
     expect(f.queue.list("local")).toHaveLength(1);
     expect(f.queue.isPending(f.first())).toBe(false);
+  });
+
+  it("removes an archive when the thread disappears after verification", async () => {
+    const f = fixture();
+    f.emit("turn/completed");
+    await settle();
+    const entry = f.first();
+    f.projection.mockImplementation(async (method, params) => {
+      if (method === "thread/archive") throw new Error("no rollout found for thread id one");
+      return metadata((params as { threadId: string }).threadId);
+    });
+
+    await expect(f.queue.archive(entry)).rejects.toThrow("会话已不存在");
+    expect(f.queue.list("local")).toEqual([]);
+    expect(f.queue.problem("local")).toContain("已移出中断队列");
+    expect(f.queue.isPending(entry)).toBe(false);
   });
 
   it("never archives a running, newer or external thread", async () => {

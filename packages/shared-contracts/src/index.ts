@@ -54,6 +54,7 @@ import { z } from "zod";
 export * from "./delegation-read.js";
 export * from "./credential-imports.js";
 export * from "./thread-open-target.js";
+export * from "./thread-origin.js";
 export * from "./harness-display-settings.js";
 export * from "./harness-presentation.js";
 export * from "./account-credits-presentation.js";

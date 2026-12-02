@@ -198,6 +198,94 @@ describe("interrupted conversations", () => {
     );
   });
 
+  it("skips system-derived Threads and reports their ids instead of queueing them", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const request = vi.fn<NativeRequest>(async (method, params) => {
+      if (method === "thread/list")
+        return {
+          result: {
+            data: [
+              { id: "user", name: "Fix the build", updatedAt: now },
+              // 列表行只带 source，没有 parentThreadId。
+              { id: "subagent-child", source: { subagent: { other: "guardian" } }, updatedAt: now },
+              { id: "guardian", threadSource: "guardian_review", updatedAt: now },
+              { id: "title", ephemeral: true, updatedAt: now },
+            ],
+          },
+        };
+      if (method === "thread/read")
+        return {
+          result: {
+            thread: {
+              name: params.threadId === "user" ? "Fix the build" : "",
+              status: { type: "idle" },
+              turns: [{ id: "turn", status: "failed" }],
+            },
+          },
+        };
+      return { result: {} };
+    });
+    const service = new InterruptedConversations(
+      request,
+      () => false,
+      async () => true,
+    );
+
+    await expect(service.list()).resolves.toEqual({
+      threads: [
+        {
+          threadId: "user",
+          turnId: "turn",
+          title: "Fix the build",
+          status: "failed",
+          owner: "codex",
+        },
+      ],
+      runningThreadIds: [],
+      stoppedTurns: [],
+      // 派生 Thread 在列表阶段就被跳过，不再逐条读取历史。
+      derivedThreadIds: ["subagent-child", "guardian", "title"],
+      unreadable: 0,
+    });
+    // 派生 Thread 在列表阶段就被跳过；读取只落在用户会话上。
+    expect(
+      request.mock.calls
+        .filter(([method]) => method === "thread/read")
+        .map(([, params]) => (params as { threadId: string }).threadId),
+    ).toEqual(["user"]);
+  });
+
+  it("does not queue a Thread that only read metadata reveals as derived", async () => {
+    const request = vi.fn<NativeRequest>(async (method) => {
+      if (method === "thread/list") return { result: { data: [{ id: "hidden-child" }] } };
+      if (method === "thread/read")
+        return {
+          result: {
+            thread: {
+              threadSource: "subagent",
+              parentThreadId: "parent",
+              status: { type: "idle" },
+              turns: [{ id: "turn", status: "failed" }],
+            },
+          },
+        };
+      return { result: {} };
+    });
+    const service = new InterruptedConversations(
+      request,
+      () => false,
+      async () => true,
+    );
+
+    await expect(service.list()).resolves.toEqual({
+      threads: [],
+      runningThreadIds: [],
+      stoppedTurns: [],
+      derivedThreadIds: ["hidden-child"],
+      unreadable: 0,
+    });
+  });
+
   it("rejects a repeated official cursor instead of reporting a partial scan", async () => {
     const request = vi.fn<NativeRequest>(async () => ({
       result: { data: [{ id: "thread" }], nextCursor: "same" },

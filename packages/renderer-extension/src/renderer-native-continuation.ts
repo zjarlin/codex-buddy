@@ -1,4 +1,9 @@
-import { nativeContinuationPrompt, type BuddyInterrupted } from "@codexhost/shared-contracts";
+import {
+  isArchivedNativeThread,
+  isUserFacingNativeThread,
+  nativeContinuationPrompt,
+  type BuddyInterrupted,
+} from "@codexhost/shared-contracts";
 import { assertNativeCodexThread } from "./renderer-native-thread.js";
 
 type InterruptedThread = BuddyInterrupted["threads"][number];
@@ -67,6 +72,10 @@ export function createNativeContinuation(options: {
     if (value.thread?.modelProvider === "codexhost" || value.thread?.cliVersion === "codexhost") {
       return null;
     }
+    // 子代理、Guardian 复核这类派生 Thread 不接受直接输入，不属于可恢复会话；
+    // 已归档的会话用户已经处理过，读不到历史也不该再回到队列。
+    if (!isUserFacingNativeThread(value.thread) || isArchivedNativeThread(value.thread))
+      return null;
     assertNativeCodexThread(value.thread, threadId);
     const activity = record(value.thread.status).type;
     // 只接受官方已知状态；无法识别时不能安全地假定会话已经停下。

@@ -44,6 +44,12 @@ export const buddyInterruptedSchema = z.object({
    * 不出现在 `threads` 里，也不再参与手动恢复或自动续接。
    */
   stoppedTurns: z.array(z.object({ threadId: z.string(), turnId: z.string() })).default([]),
+  /**
+   * 扫描中识别为系统派生 Thread（子代理、Guardian 复核、标题生成等）的会话 ID。
+   * 它们不会出现在 `threads` 里；客户端据此清掉历史版本误入队列的条目。
+   * 省略等价于空数组，旧 Host 不返回该字段时行为不变。
+   */
+  derivedThreadIds: z.array(z.string()).optional(),
   unreadable: z.number(),
 });
 export type BuddyInterrupted = z.infer<typeof buddyInterruptedSchema>;

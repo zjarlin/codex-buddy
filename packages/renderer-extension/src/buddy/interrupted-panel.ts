@@ -3,6 +3,7 @@ import ChevronDown from "lucide/dist/esm/icons/chevron-down.mjs";
 import ChevronRight from "lucide/dist/esm/icons/chevron-right.mjs";
 import Play from "lucide/dist/esm/icons/play.mjs";
 import RefreshCw from "lucide/dist/esm/icons/refresh-cw.mjs";
+import Trash2 from "lucide/dist/esm/icons/trash-2.mjs";
 import type { RendererModelClient } from "../renderer-model-client.js";
 import type { ModelShortcutView } from "../renderer-model-shortcuts.js";
 import { MODEL_FAVORITES_CHANGED, readModelFavorites } from "../renderer-model-favorites.js";
@@ -13,6 +14,7 @@ import {
   type InterruptedQueue,
   type InterruptedQueueEntry,
 } from "./interrupted-queue.js";
+import { INTERRUPTED_SWEEP_LIMIT } from "./interrupted-sweep.js";
 
 type InterruptedThread = InterruptedQueueEntry;
 const messages = {
@@ -27,6 +29,30 @@ const messages = {
     resuming: "正在恢复…",
     resumeAll: "一键恢复所有",
     resumeAllHint: "按顺序恢复当前连接下列表中的所有中断会话。",
+    sweep: "清理队列",
+    sweepHint:
+      "按原生状态核对全部已连接 Host 的记录：已归档、系统派生 Thread 和已不存在的会话移出队列，可恢复的中断保留。",
+    sweeping: "正在清理…",
+    sweepDone: (
+      count: number,
+      remaining: number,
+      unchecked: number,
+      offline: number,
+      hosts: number,
+    ) => {
+      const parts = [count === 0 ? "没有可清理的记录。" : `已清理 ${count} 条不可恢复的记录。`];
+      if (unchecked > 0)
+        parts.push(
+          `每轮每个连接只核对前 ${INTERRUPTED_SWEEP_LIMIT} 条，还有 ${unchecked} 条请再点一次继续。`,
+        );
+      if (offline > 0) parts.push(`另有 ${offline} 条属于本轮未连接的 Host，连接后再清理。`);
+      if (remaining > 0)
+        parts.push(`已核对的 ${hosts} 个 Host 中仍有 ${remaining} 条可恢复的中断。`);
+      else if (unchecked === 0 && offline === 0)
+        parts.push(`队列已清空（检查了 ${hosts} 个 Host）。`);
+      return parts.join("");
+    },
+    sweepFailed: "清理失败",
     autoResume: "网关恢复后自动续接",
     autoResumeHint:
       "中断队列非空时检查网关 /ready（不可用时回退 /health）；恢复后自动逐条续接。已取消的会话不自动续接，同一回合最多自动尝试 3 次。",
@@ -72,6 +98,39 @@ const messages = {
     resuming: "Resuming…",
     resumeAll: "Resume all",
     resumeAllHint: "Resume all interrupted conversations listed on this connection, one by one.",
+    sweep: "Clean up queue",
+    sweepHint:
+      "Check every record on all connected Hosts against native state: archived, system-derived and vanished conversations leave the queue; recoverable interruptions stay.",
+    sweeping: "Cleaning up…",
+    sweepDone: (
+      count: number,
+      remaining: number,
+      unchecked: number,
+      offline: number,
+      hosts: number,
+    ) => {
+      const parts = [
+        count === 0
+          ? "Nothing to clean up."
+          : `Removed ${count} unrecoverable record${count === 1 ? "" : "s"}.`,
+      ];
+      if (unchecked > 0)
+        parts.push(
+          `Each connection is checked ${INTERRUPTED_SWEEP_LIMIT} records per pass; click again for the remaining ${unchecked}.`,
+        );
+      if (offline > 0)
+        parts.push(
+          `${offline} record${offline === 1 ? "" : "s"} belong to Hosts that are not connected right now; clean them up after reconnecting.`,
+        );
+      if (remaining > 0)
+        parts.push(
+          `${remaining} recoverable interruption${remaining === 1 ? "" : "s"} remained across ${hosts} checked Host${hosts === 1 ? "" : "s"}.`,
+        );
+      else if (unchecked === 0 && offline === 0)
+        parts.push(`The queue is empty (checked ${hosts} Host${hosts === 1 ? "" : "s"}).`);
+      return parts.join(" ");
+    },
+    sweepFailed: "Cleanup failed",
     autoResume: "Resume after gateway recovers",
     autoResumeHint:
       "While the interruption queue is non-empty, probe the gateway /ready endpoint (falling back to /health); resume queued chats one by one after recovery. Cancelled chats are never resumed automatically, and each turn is tried at most 3 times.",
@@ -153,6 +212,8 @@ function session(client: RendererModelClient | null, hostId: string | null = nul
     failures: new Map<string, string>(),
     loading: false,
     batch: false,
+    sweeping: false,
+    notice: "",
     total: null as number | null,
     completed: 0,
     succeeded: 0,
@@ -426,6 +487,49 @@ export function createInterruptedPanel(
     }
   }
 
+  // 清理只按原生状态判断，不发继续消息；可恢复的中断原样保留。
+  // 面板只列当前连接的记录，但残留记录分散在各 Host 上，因此一次清理覆盖全部已连接 Host。
+  async function sweepQueue(): Promise<boolean> {
+    const target = state;
+    if (
+      !current(target) ||
+      !target.hostId ||
+      !target.client ||
+      target.sweeping ||
+      target.batch ||
+      target.loading
+    ) {
+      return false;
+    }
+    target.sweeping = true;
+    target.notice = "";
+    target.error = "";
+    render();
+    try {
+      const { cleared, remaining, unchecked, offline, hosts } = await queue.sweepAll();
+      if (!current(target)) return true;
+      target.notice = messages[getLocale()].sweepDone(
+        cleared,
+        remaining,
+        unchecked,
+        offline,
+        hosts,
+      );
+      target.threads = queue.list(target.hostId);
+      return true;
+    } catch (failure) {
+      if (current(target))
+        target.error = `${messages[getLocale()].sweepFailed}: ${errorMessage(failure)}`;
+      return false;
+    } finally {
+      target.sweeping = false;
+      if (current(target)) {
+        render();
+        autoResume?.update();
+      }
+    }
+  }
+
   async function resumeAll(modelId?: string): Promise<void> {
     await resumeEntries(state, state.threads, modelId, "manual");
   }
@@ -441,6 +545,7 @@ export function createInterruptedPanel(
       busy: () =>
         state.loading ||
         state.batch ||
+        state.sweeping ||
         state.pending.size > 0 ||
         state.threads.some(queue.isPending),
       candidates: () => (state.hostId ? queue.list(state.hostId) : []),
@@ -461,12 +566,13 @@ export function createInterruptedPanel(
   function render(): void {
     const m = messages[getLocale()];
     // 补录或批量恢复期间自动展开，让用户看到进度；结束后回到用户选择的状态。
-    const expanded = !collapsed || state.batch || state.loading;
+    const expanded = !collapsed || state.batch || state.loading || state.sweeping;
     header.update({
       available: Boolean(state.hostId && state.client?.buddyContinue),
       busy:
         state.loading ||
         state.batch ||
+        state.sweeping ||
         state.pending.size > 0 ||
         state.threads.some(queue.isPending),
       loading: state.loading,
@@ -491,6 +597,8 @@ export function createInterruptedPanel(
       state.threads,
       state.loading,
       state.batch,
+      state.sweeping,
+      state.notice,
       state.error,
       state.unreadable,
       state.vanished,
@@ -566,6 +674,7 @@ export function createInterruptedPanel(
     const queueError = state.hostId ? queue.problem(state.hostId) : "";
     if (queueError) note(queueError, true);
     if (state.unreadable > 0) note(`${state.unreadable} ${m.unreadable}`);
+    if (state.notice) note(state.notice);
     const auto = state.auto;
     if (state.autoResumeEnabled && auto && auto.pending + auto.exhausted > 0) {
       const primaryDown = auto.providers.some(
@@ -605,7 +714,17 @@ export function createInterruptedPanel(
     all.addEventListener("click", () => {
       void resumeAll();
     });
-    toolbar.append(reload, all);
+    const clean = document.createElement("button");
+    clean.type = "button";
+    clean.title = m.sweepHint;
+    clean.setAttribute("aria-label", m.sweep);
+    clean.append(createElement(Trash2, { width: 14, height: 14, "aria-hidden": "true" }));
+    clean.append(state.sweeping ? m.sweeping : m.sweep);
+    clean.disabled = state.loading || state.batch || state.sweeping;
+    clean.addEventListener("click", () => {
+      void sweepQueue();
+    });
+    toolbar.append(reload, all, clean);
     const autoSupported = Boolean(state.client.buddyHealth && state.client.buddyContinue);
     const autoLabel = document.createElement("label");
     autoLabel.className = "buddy-interrupted-auto-resume";

@@ -1328,24 +1328,32 @@ describe("Renderer fixed Model request client", () => {
 
     await expect(client.readThreadTurnState("thread-1")).resolves.toEqual({
       running: false,
+      archived: false,
+      derived: false,
       status: "interrupted",
       turnId: "turn-1",
       turnStatus: "interrupted",
     });
     await expect(client.readThreadTurnState("thread-2")).resolves.toEqual({
       running: false,
+      archived: false,
+      derived: false,
       status: "interrupted",
       turnId: "turn-2",
       turnStatus: "inProgress",
     });
     await expect(client.readThreadTurnState("thread-3")).resolves.toEqual({
       running: true,
+      archived: false,
+      derived: false,
       status: null,
       turnId: null,
       turnStatus: null,
     });
     await expect(client.readThreadTurnState("thread-4")).resolves.toEqual({
       running: false,
+      archived: false,
+      derived: false,
       status: null,
       turnId: "turn-3",
       turnStatus: "completed",
@@ -1378,6 +1386,8 @@ describe("Renderer fixed Model request client", () => {
 
     await expect(client.readThreadTurnState("thread-legacy")).resolves.toEqual({
       running: false,
+      archived: false,
+      derived: false,
       status: "cancelled",
       turnId: "turn-legacy",
       turnStatus: "cancelled",

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  isArchivedNativeThread,
   isDerivedNativeThread,
   isEphemeralNativeThread,
   isUserFacingNativeThread,
@@ -64,5 +65,22 @@ describe("native Thread origin", () => {
       true,
     );
     expect(isUserFacingNativeThread({ threadSource: "futureSourceKind" })).toBe(true);
+  });
+
+  it("recognises archived rollouts from the flag or the archived_sessions path", () => {
+    expect(isArchivedNativeThread({ archived: true })).toBe(true);
+    expect(
+      isArchivedNativeThread({ path: "/home/u/.codex/archived_sessions/rollout-1.jsonl" }),
+    ).toBe(true);
+    expect(
+      isArchivedNativeThread({ path: "C:\\Users\\u\\.codex\\archived_sessions\\r.jsonl" }),
+    ).toBe(true);
+    expect(isArchivedNativeThread({ path: "/home/u/.codex/sessions/rollout-1.jsonl" })).toBe(false);
+    // 名字里带 archived_sessions 但不是路径段时不能误判。
+    expect(
+      isArchivedNativeThread({ path: "/home/u/.codex/archived_sessions_backup/x.jsonl" }),
+    ).toBe(false);
+    expect(isArchivedNativeThread({ archived: false })).toBe(false);
+    expect(isArchivedNativeThread(null)).toBe(false);
   });
 });

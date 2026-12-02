@@ -87,6 +87,17 @@ export function isDerivedNativeThread(thread: unknown): boolean {
   return text(value.agentNickname) !== "";
 }
 
+/**
+ * 原生 `thread/read` 不返回归档标记，只把 rollout 移进 `archived_sessions/`。
+ * 归档是用户已经处理过的终态：既不能恢复，也不该继续留在中断队列里。
+ */
+export function isArchivedNativeThread(thread: unknown): boolean {
+  const value = record(thread);
+  if (!value) return false;
+  if (value.archived === true) return true;
+  return /(^|[\\/])archived_sessions([\\/]|$)/u.test(text(value.path));
+}
+
 /** 面向用户的会话：既不是标题生成 Thread，也不是系统派生 Thread。 */
 export function isUserFacingNativeThread(thread: unknown): boolean {
   return !isEphemeralNativeThread(thread) && !isDerivedNativeThread(thread);
